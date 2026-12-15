@@ -237,7 +237,7 @@ fn pose_patches(
     let mut all = patches.to_vec();
 
     if with_mirrors {
-        for patch in patches.chunks_exact(PATCH_LEN) {
+        for patch in patches.as_chunks::<PATCH_LEN>().0 {
             mirror_patch(patch, &mut all);
         }
     }
@@ -252,7 +252,7 @@ fn all_poses(data: &Dataset, limit: usize, rng: &mut fastrand::Rng) -> Vec<u8> {
     for patches in &data.positives {
         all.extend_from_slice(patches);
 
-        for patch in patches.chunks_exact(PATCH_LEN) {
+        for patch in patches.as_chunks::<PATCH_LEN>().0 {
             mirror_patch(patch, &mut all);
         }
     }

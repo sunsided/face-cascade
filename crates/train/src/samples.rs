@@ -35,7 +35,7 @@ impl Samples {
     pub fn from_patches(patches: &[u8]) -> Self {
         let mut samples = Self::default();
 
-        for patch in patches.chunks_exact(PATCH_LEN) {
+        for patch in patches.as_chunks::<PATCH_LEN>().0 {
             samples.push(patch);
         }
 

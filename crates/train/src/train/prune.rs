@@ -27,13 +27,13 @@ impl Traces {
         for faces in sets {
             let samples = &faces.samples;
 
-            for index in 0..samples.len() {
+            for (index, &initial) in faces.initial.iter().enumerate().take(samples.len()) {
                 let origin = index * TABLE_LEN;
                 compiled.trace(
                     samples.tables(),
                     origin,
                     samples.inv_sigma(index),
-                    faces.initial[index],
+                    initial,
                     &mut trace,
                 );
                 scores.extend_from_slice(&trace);

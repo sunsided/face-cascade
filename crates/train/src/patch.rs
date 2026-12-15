@@ -110,7 +110,7 @@ fn bilinear(image: &GrayImage, x: f32, y: f32) -> f32 {
 
 /// Flips a [`PATCH_LEN`]-pixel patch left to right, appending the result to `out`.
 pub fn mirror_patch(patch: &[u8], out: &mut Vec<u8>) {
-    for row in patch.chunks_exact(WINDOW) {
+    for row in patch.as_chunks::<WINDOW>().0 {
         out.extend(row.iter().rev());
     }
 }

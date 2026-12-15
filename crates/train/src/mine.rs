@@ -261,7 +261,7 @@ fn scan_level(
 
 /// Copies the window at `(x, y)` into `out`.
 fn copy_window(level: &GrayImage, x: usize, y: usize, out: &mut [u8]) {
-    for (row, target) in out.chunks_exact_mut(WINDOW).enumerate() {
+    for (row, target) in out.as_chunks_mut::<WINDOW>().0.iter_mut().enumerate() {
         let start = (y + row) * level.width() + x;
         target.copy_from_slice(&level.data()[start..start + WINDOW]);
     }
