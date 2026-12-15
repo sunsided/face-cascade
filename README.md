@@ -74,7 +74,7 @@ cargo run --release -p facecascade-app          # native window
 cd crates/app && trunk serve --release          # browser, http://127.0.0.1:8080
 ```
 
-The native build uses [`nokhwa`](https://crates.io/crates/nokhwa) for the camera; on
+The native build uses `Video4Linux` or, elsewhere, [`nokhwa`](https://crates.io/crates/nokhwa) for the camera; on
 Linux it needs `libclang` and the V4L2 headers at build time. The browser build uses
 `getUserMedia`. In both, an image file dropped onto the window is searched as a still.
 

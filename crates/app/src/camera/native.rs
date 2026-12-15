@@ -1,14 +1,41 @@
-//! Native camera capture through `nokhwa`, on a background thread.
+//! Native camera capture on a background thread.
+//!
+//! The system specific part sits in a backend module with three items: `list`, and a
+//! `Source` with `open` and `next_frame`. Linux talks to `Video4Linux` directly,
+//! everything else goes through `nokhwa`.
+
+#[cfg(not(target_os = "linux"))]
+#[path = "native/nokhwa.rs"]
+mod backend;
+#[cfg(target_os = "linux")]
+#[path = "native/v4l.rs"]
+mod backend;
+mod mjpeg;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use eframe::egui;
-use nokhwa::pixel_format::RgbFormat;
-use nokhwa::utils::{ApiBackend, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
 
 use super::{Device, Frame};
+
+/// Pixel encodings [`decode`] understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    /// A sequence of JPEG pictures.
+    Mjpeg,
+    /// Packed YUV 4:2:2 in the order Y, U, Y, V.
+    Yuyv,
+    /// Planar luma followed by interleaved chroma at half resolution.
+    Nv12,
+    /// One byte of luma per pixel, typical for infrared cameras.
+    Gray,
+    /// Packed red, green, blue.
+    Rgb,
+    /// Packed blue, green, red.
+    Bgr,
+}
 
 /// State shared between the capture thread and the user interface.
 #[derive(Default)]
@@ -53,9 +80,6 @@ pub struct Cameras {
 impl Cameras {
     /// Creates the camera list; `ctx` is repainted whenever a frame arrives.
     pub fn new(ctx: &egui::Context) -> Self {
-        #[cfg(target_os = "macos")]
-        nokhwa::nokhwa_initialize(|_granted| {});
-
         let mut cameras = Self {
             ctx: ctx.clone(),
             devices: Vec::new(),
@@ -69,16 +93,8 @@ impl Cameras {
 
     /// Queries the system for cameras again.
     pub fn refresh(&mut self) {
-        match nokhwa::query(ApiBackend::Auto) {
-            Ok(found) => {
-                self.devices = found
-                    .iter()
-                    .map(|info| Device {
-                        id: info.index().as_string(),
-                        label: info.human_name(),
-                    })
-                    .collect();
-            }
+        match backend::list() {
+            Ok(devices) => self.devices = devices,
             Err(error) => self.set_error(format!("cannot list cameras: {error}")),
         }
     }
@@ -98,9 +114,7 @@ impl Cameras {
         self.close();
         self.lock().error = None;
 
-        let index = id
-            .parse()
-            .map_or_else(|_| CameraIndex::String(id.to_owned()), CameraIndex::Index);
+        let id = id.to_owned();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let (stop, shared, ctx) = (
@@ -108,7 +122,7 @@ impl Cameras {
                 Arc::clone(&self.shared),
                 self.ctx.clone(),
             );
-            move || capture_loop(&index, &stop, &shared, &ctx)
+            move || capture_loop(&id, &stop, &shared, &ctx)
         });
 
         self.capture = Some(Capture {
@@ -144,22 +158,13 @@ impl Cameras {
 }
 
 /// Body of the capture thread: opens the camera and publishes frames until told to stop.
-fn capture_loop(
-    index: &CameraIndex,
-    stop: &AtomicBool,
-    shared: &Mutex<Shared>,
-    ctx: &egui::Context,
-) {
+fn capture_loop(id: &str, stop: &AtomicBool, shared: &Mutex<Shared>, ctx: &egui::Context) {
     let publish = |update: &dyn Fn(&mut Shared)| {
         update(&mut shared.lock().unwrap_or_else(PoisonError::into_inner));
         ctx.request_repaint();
     };
-    let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
-    let mut camera = match nokhwa::Camera::new(index.clone(), format).and_then(|mut camera| {
-        camera.open_stream()?;
-        Ok(camera)
-    }) {
-        Ok(camera) => camera,
+    let mut source = match backend::Source::open(id) {
+        Ok(source) => source,
         Err(error) => {
             publish(&|shared| shared.error = Some(format!("cannot open camera: {error}")));
             return;
@@ -167,20 +172,7 @@ fn capture_loop(
     };
 
     while !stop.load(Ordering::Relaxed) {
-        let frame = camera
-            .frame()
-            .map_err(|error| error.to_string())
-            .and_then(|buffer| {
-                let resolution = buffer.resolution();
-                decode(
-                    buffer.buffer(),
-                    buffer.source_frame_format(),
-                    resolution.width() as usize,
-                    resolution.height() as usize,
-                )
-            });
-
-        match frame {
+        match source.next_frame() {
             Ok(frame) => publish(&|shared| shared.frame = Some(frame.clone())),
             Err(error) => {
                 publish(&|shared| shared.error = Some(format!("camera stopped: {error}")));
@@ -188,18 +180,18 @@ fn capture_loop(
             }
         }
     }
-
-    // The stream ends with the camera; a failure to stop it cleanly changes nothing for the user.
-    camera.stop_stream().ok();
 }
 
 /// Converts a raw camera buffer to RGBA.
-fn decode(bytes: &[u8], format: FrameFormat, width: usize, height: usize) -> Result<Frame, String> {
+fn decode(bytes: &[u8], format: Encoding, width: usize, height: usize) -> Result<Frame, String> {
     let rgba = match format {
-        FrameFormat::MJPEG => {
-            let picture = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
-                .map_err(|error| error.to_string())?
-                .to_rgba8();
+        Encoding::Mjpeg => {
+            let picture = image::load_from_memory_with_format(
+                &mjpeg::with_tables(bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .map_err(|error| error.to_string())?
+            .to_rgba8();
             let (width, height) = (picture.width() as usize, picture.height() as usize);
 
             return Ok(Frame {
@@ -208,21 +200,21 @@ fn decode(bytes: &[u8], format: FrameFormat, width: usize, height: usize) -> Res
                 rgba: picture.into_raw(),
             });
         }
-        FrameFormat::YUYV => yuyv_to_rgba(bytes),
-        FrameFormat::RAWRGB => bytes
+        Encoding::Yuyv => yuyv_to_rgba(bytes),
+        Encoding::Rgb => bytes
             .as_chunks::<3>()
             .0
             .iter()
             .flat_map(|&[r, g, b]| [r, g, b, 255])
             .collect(),
-        FrameFormat::RAWBGR => bytes
+        Encoding::Bgr => bytes
             .as_chunks::<3>()
             .0
             .iter()
             .flat_map(|&[b, g, r]| [r, g, b, 255])
             .collect(),
-        FrameFormat::GRAY => bytes.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        FrameFormat::NV12 => nv12_to_rgba(bytes, width, height),
+        Encoding::Gray => bytes.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        Encoding::Nv12 => nv12_to_rgba(bytes, width, height),
     };
 
     if rgba.len() == width * height * 4 {
