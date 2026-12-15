@@ -6,6 +6,17 @@
 //! prediction at about the predicted size. A full scan runs every few frames to
 //! pick up new faces, and whenever nothing is being tracked.
 //!
+//! The cascades only know upright faces. Each track therefore carries the head's
+//! roll and the local search turns its region upright by it. Full scans take turns through a fixed set
+//! of rolls, one per scan, so that tilted heads are picked up without making any
+//! single frame more expensive.
+//!
+//! With a [`PoseEstimator`] (see [`Tracker::with_estimator`]) every match is measured
+//! again: the estimator returns a finer box than the sliding window can, together with
+//! head pose and landmarks. From frame to frame the face is then followed by aligning
+//! it with its previous image, which is exact but drifts; the estimator's box only
+//! pulls slowly against that drift.
+//!
 //! ```mermaid
 //! flowchart LR
 //!   predict[predict every track] --> local[search around each prediction]
@@ -21,15 +32,42 @@ use minikalman::regular::builder::{
     KalmanFilterBuilder, KalmanFilterObservationType, KalmanFilterType,
 };
 
+use crate::align::{Placement, Template};
 use crate::detect::{Detection, Detector, Params, View};
 use crate::gray::GrayImage;
 use crate::nms::iou;
+use crate::pose::{FaceShape, LANDMARKS, PoseEstimator};
+use crate::steady::SteadyShape;
 
 /// Filter states: center x, center y, size and their rates of change per second.
 const STATES: usize = 6;
 
 /// Observed quantities: center x, center y and size.
 const OBSERVATIONS: usize = 3;
+
+/// Rolls in degrees that consecutive full scans go through.
+const SCAN_ROLLS: [f32; 5] = [0.0, 30.0, -30.0, 60.0, -60.0];
+
+/// Roll offsets in degrees tried around a track's roll, indexed by its consecutive misses.
+const RETRY_ROLLS: [f32; 3] = [0.0, 20.0, -20.0];
+
+/// Rolls smaller than this, in degrees, are searched without turning the image.
+const LEVEL_ROLL: f32 = 6.0;
+
+/// Overlap with the detection from which the predicted box is good enough to measure from.
+const TRUSTED_IOU: f32 = 0.5;
+
+/// Share of the difference between estimated and aligned box that is corrected per second.
+const DRIFT_PULL: f32 = 2.0;
+
+/// The same for the roll, whose estimates are noisier compared to how exact the alignment is.
+const ROLL_PULL: f32 = 0.7;
+
+/// Difference in face sizes beyond which the alignment has lost the face.
+const MAX_DRIFT: f32 = 0.2;
+
+/// How much slower a face's size changes than its position, for the process noise.
+const SIZE_CALM: f32 = 0.3;
 
 /// Settings of a [`Tracker`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,6 +86,10 @@ pub struct Config {
     pub acceleration: f32,
     /// Standard deviation of a detection's position and size, in face sizes.
     pub measurement_noise: f32,
+    /// The same for boxes measured by the pose estimator.
+    pub refined_noise: f32,
+    /// The same for boxes that were aligned with the previous frame.
+    pub aligned_noise: f32,
     /// Weight of the newest frame in the smoothed yaw and confidence.
     pub smoothing: f32,
 }
@@ -62,6 +104,8 @@ impl Default for Config {
             min_hits: 2,
             acceleration: 6.0,
             measurement_noise: 0.06,
+            refined_noise: 0.03,
+            aligned_noise: 0.003,
             smoothing: 0.35,
         }
     }
@@ -84,6 +128,13 @@ pub struct TrackedFace {
     pub vy: f32,
     /// Smoothed yaw in degrees, positive when facing the right image border.
     pub yaw_deg: f32,
+    /// Smoothed pitch in degrees, positive when looking up; `None` without a [`PoseEstimator`].
+    pub pitch_deg: Option<f32>,
+    /// In-plane rotation in degrees, positive when tilted clockwise on screen.
+    pub roll_deg: f32,
+    /// Smoothed landmarks in image pixels, ordered as in [`FaceShape::landmarks`];
+    /// `None` without a [`PoseEstimator`].
+    pub landmarks: Option<[(f32, f32); LANDMARKS]>,
     /// Coarse viewing direction derived from the smoothed yaw.
     pub view: View,
     /// Smoothed detection confidence in `0..=1`.
@@ -102,6 +153,12 @@ struct Track {
     measurement: KalmanFilterObservationType<STATES, OBSERVATIONS, f32>,
     /// Exponentially smoothed yaw in degrees.
     yaw_deg: f32,
+    /// Appearance of the face when it was last measured, to align the next frame with.
+    template: Option<Template>,
+    /// Smoothed pose and landmarks, once measured.
+    shape: Option<SteadyShape>,
+    /// In-plane rotation in degrees at which the face is searched.
+    roll_deg: f32,
     /// Exponentially smoothed confidence.
     confidence: f32,
     /// Number of frames with a matching detection.
@@ -140,6 +197,9 @@ impl Track {
             filter,
             measurement,
             yaw_deg: detection.yaw_deg,
+            template: None,
+            shape: None,
+            roll_deg: detection.roll_deg,
             confidence: detection.confidence,
             hits: 1,
             misses: 0,
@@ -177,6 +237,7 @@ impl Track {
         // Discrete white-noise acceleration, uncorrelated between the three axes.
         self.filter.direct_process_noise_mut().apply(|q| {
             for i in 0..3 {
+                let spread = if i == 2 { SIZE_CALM * spread } else { spread };
                 q.set_at(i, i, 0.25 * dt.powi(4) * spread * spread);
                 q.set_at(i, i + 3, 0.5 * dt.powi(3) * spread * spread);
                 q.set_at(i + 3, i, 0.5 * dt.powi(3) * spread * spread);
@@ -188,9 +249,94 @@ impl Track {
 
     /// Folds a matching detection into the estimate.
     fn correct(&mut self, detection: &Detection, config: &Config) {
+        let center = (
+            detection.x + detection.size / 2.0,
+            detection.y + detection.size / 2.0,
+        );
         let sigma = config.measurement_noise * detection.size;
         let blend = config.smoothing;
 
+        self.correct_box(center, detection.size, sigma);
+        self.roll_deg = detection.roll_deg;
+        self.yaw_deg += blend * (detection.yaw_deg - self.yaw_deg);
+        self.count_hit(detection, config);
+    }
+
+    /// The predicted placement of the face.
+    fn placement(&self) -> Placement {
+        let (x, y, size) = self.state();
+
+        Placement {
+            center: (x, y),
+            size,
+            roll_deg: self.roll_deg,
+        }
+    }
+
+    /// Replaces the box and roll of `shape` by ones that move exactly as the image did.
+    ///
+    /// Returns whether the alignment with the previous frame succeeded; if not, `shape`
+    /// is left as the estimator saw it.
+    fn steady(&self, image: &GrayImage, shape: &mut FaceShape, dt: f32) -> bool {
+        let aligned = self
+            .template
+            .as_ref()
+            .and_then(|template| template.align(image, self.placement()))
+            .filter(|aligned| drift(aligned, shape) < MAX_DRIFT);
+        let Some(aligned) = aligned else {
+            return false;
+        };
+        let pull = (DRIFT_PULL * dt).min(1.0);
+        let toward = |from: f32, to: f32| from + pull * (to - from);
+        let blinking = self.shape.as_ref().is_some_and(SteadyShape::is_blinking);
+        let roll_pull = if shape.pupils || !blinking {
+            ROLL_PULL * dt
+        } else {
+            0.0
+        };
+
+        shape.center = (
+            toward(aligned.center.0, shape.center.0),
+            toward(aligned.center.1, shape.center.1),
+        );
+        shape.size = toward(aligned.size, shape.size);
+        shape.pose.roll_deg =
+            aligned.roll_deg + roll_pull * (shape.pose.roll_deg - aligned.roll_deg);
+
+        true
+    }
+
+    /// Folds in a matching detection that was measured again as `shape`, `dt` seconds after the last.
+    ///
+    /// `noise` is the standard deviation of the measured box in face sizes.
+    fn correct_shape(
+        &mut self,
+        detection: &Detection,
+        shape: &FaceShape,
+        noise: f32,
+        dt: f32,
+        config: &Config,
+    ) {
+        self.correct_box(shape.center, shape.size, noise * shape.size);
+        self.roll_deg = shape.pose.roll_deg;
+
+        match &mut self.shape {
+            Some(steady) => steady.update(shape, dt),
+            None => self.shape = Some(SteadyShape::new(shape)),
+        }
+
+        self.count_hit(detection, config);
+    }
+
+    /// Notes that the face was seen in this frame.
+    fn count_hit(&mut self, detection: &Detection, config: &Config) {
+        self.confidence += config.smoothing * (detection.confidence - self.confidence);
+        self.hits += 1;
+        self.misses = 0;
+    }
+
+    /// Corrects position and size with a measured box of standard deviation `sigma`.
+    fn correct_box(&mut self, center: (f32, f32), size: f32, sigma: f32) {
         self.measurement
             .measurement_noise_covariance_mut()
             .apply(|r| {
@@ -199,16 +345,11 @@ impl Track {
                 }
             });
         self.measurement.measurement_vector_mut().apply(|z| {
-            z[0] = detection.x + detection.size / 2.0;
-            z[1] = detection.y + detection.size / 2.0;
-            z[2] = detection.size;
+            z[0] = center.0;
+            z[1] = center.1;
+            z[2] = size;
         });
         self.filter.correct(&mut self.measurement);
-
-        self.yaw_deg += blend * (detection.yaw_deg - self.yaw_deg);
-        self.confidence += blend * (detection.confidence - self.confidence);
-        self.hits += 1;
-        self.misses = 0;
     }
 
     /// Records a frame without a matching detection.
@@ -217,10 +358,22 @@ impl Track {
         self.confidence *= 1.0 - config.smoothing;
     }
 
+    /// The roll to search at next: the believed one, or one beside it after a miss.
+    fn search_roll(&self) -> f32 {
+        let roll = self.roll_deg + RETRY_ROLLS[self.misses as usize % RETRY_ROLLS.len()];
+
+        if roll.abs() < LEVEL_ROLL { 0.0 } else { roll }
+    }
+
     /// The public view of the track.
     fn report(&self) -> TrackedFace {
         let (x, y, size) = self.square();
         let state = self.filter.state_vector();
+        let yaw_deg = self
+            .shape
+            .as_ref()
+            .map_or(self.yaw_deg, SteadyShape::yaw_deg);
+        let center = (x + size / 2.0, y + size / 2.0);
 
         TrackedFace {
             id: self.id,
@@ -229,8 +382,14 @@ impl Track {
             size,
             vx: state[3],
             vy: state[4],
-            yaw_deg: self.yaw_deg,
-            view: View::from_yaw(self.yaw_deg),
+            yaw_deg,
+            pitch_deg: self.shape.as_ref().map(SteadyShape::pitch_deg),
+            roll_deg: self.roll_deg,
+            landmarks: self
+                .shape
+                .as_ref()
+                .map(|shape| shape.landmarks(center, size, self.roll_deg)),
+            view: View::from_yaw(yaw_deg),
             confidence: self.confidence,
             misses: self.misses,
         }
@@ -242,12 +401,16 @@ impl Track {
 pub struct Tracker {
     /// Settings.
     config: Config,
+    /// Measures matched faces again, if set.
+    estimator: Option<PoseEstimator>,
     /// The live tracks.
     tracks: Vec<Track>,
     /// Identifier for the next new track.
     next_id: u64,
     /// Frames since the last full scan.
     since_full_scan: u32,
+    /// Index into [`SCAN_ROLLS`] of the next full scan.
+    next_roll: usize,
     /// Whether the most recent [`Tracker::step`] scanned the whole frame.
     scanned_fully: bool,
 }
@@ -259,6 +422,15 @@ impl Tracker {
         Self {
             config,
             ..Self::default()
+        }
+    }
+
+    /// Adds a pose estimator, which steadies the boxes and provides pose and landmarks.
+    #[must_use]
+    pub fn with_estimator(self, estimator: PoseEstimator) -> Self {
+        Self {
+            estimator: Some(estimator),
+            ..self
         }
     }
 
@@ -283,6 +455,7 @@ impl Tracker {
     pub fn reset(&mut self) {
         self.tracks.clear();
         self.since_full_scan = 0;
+        self.next_roll = 0;
     }
 
     /// Processes the next frame and returns the confirmed faces, most confident first.
@@ -302,9 +475,19 @@ impl Tracker {
             track.predict(dt, &self.config);
             let found = search_near(detector, image, params, track, &self.config);
 
-            match found {
-                Some(detection) => track.correct(&detection, &self.config),
-                None => track.miss(&self.config),
+            match (found, &self.estimator) {
+                (Some(detection), Some(estimator)) => {
+                    let mut shape = measure(estimator, image, track, &detection);
+                    let noise = if track.steady(image, &mut shape, dt) {
+                        self.config.aligned_noise
+                    } else {
+                        self.config.refined_noise
+                    };
+                    track.correct_shape(&detection, &shape, noise, dt, &self.config);
+                    track.template = Template::new(image, &track.placement());
+                }
+                (Some(detection), None) => track.correct(&detection, &self.config),
+                (None, _) => track.miss(&self.config),
             }
         }
 
@@ -313,7 +496,9 @@ impl Tracker {
             self.tracks.is_empty() || self.since_full_scan >= self.config.full_scan_every;
 
         if self.scanned_fully {
-            self.adopt_new_faces(&detector.detect(image, params));
+            let roll = SCAN_ROLLS[self.next_roll];
+            self.next_roll = (self.next_roll + 1) % SCAN_ROLLS.len();
+            self.adopt_new_faces(&scan_frame(detector, image, params, roll));
             self.since_full_scan = 0;
         }
 
@@ -376,7 +561,57 @@ impl Tracker {
     }
 }
 
+/// Largest difference in position or size between an aligned and an estimated box, in face sizes.
+fn drift(aligned: &Placement, shape: &FaceShape) -> f32 {
+    let dx = aligned.center.0 - shape.center.0;
+    let dy = aligned.center.1 - shape.center.1;
+
+    dx.hypot(dy).max((aligned.size - shape.size).abs()) / shape.size
+}
+
+/// Measures a matched face with the pose estimator.
+///
+/// The prediction is a calmer starting point than the detection, whose box jumps
+/// between window positions, but after a surprise only the detection is right.
+fn measure(
+    estimator: &PoseEstimator,
+    image: &GrayImage,
+    track: &Track,
+    detection: &Detection,
+) -> FaceShape {
+    let found = (detection.x, detection.y, detection.size);
+    let predicted = track.square();
+
+    if track.misses == 0 && iou(predicted, found) > TRUSTED_IOU {
+        estimator.estimate(image, predicted, track.roll_deg)
+    } else {
+        estimator.estimate(image, found, detection.roll_deg)
+    }
+}
+
+/// Searches the whole frame for faces tilted by about `roll_deg`.
+fn scan_frame(
+    detector: &mut Detector,
+    image: &GrayImage,
+    params: &Params,
+    roll_deg: f32,
+) -> Vec<Detection> {
+    if roll_deg == 0.0 {
+        return detector.detect(image, params);
+    }
+
+    let (width, height) = (image.width() as f32, image.height() as f32);
+    let (sin, cos) = roll_deg.to_radians().sin_cos();
+    let (sin, cos) = (sin.abs(), cos.abs());
+    let bounds = (width * cos + height * sin, width * sin + height * cos);
+
+    detector.detect_rolled(image, (width / 2.0, height / 2.0), bounds, roll_deg, params)
+}
+
 /// Searches the region around a track's prediction and returns the best matching detection.
+///
+/// A coarse search finds most faces at a third of the cost; only if it fails, every
+/// window position is tried.
 fn search_near(
     detector: &mut Detector,
     image: &GrayImage,
@@ -385,30 +620,30 @@ fn search_near(
     config: &Config,
 ) -> Option<Detection> {
     let (cx, cy, size) = track.state();
-    let half = 0.5 * config.search_scale * size;
-    let left = (cx - half).max(0.0) as usize;
-    let top = (cy - half).max(0.0) as usize;
-    let right = ((cx + half) as usize).min(image.width());
-    let bottom = ((cy + half) as usize).min(image.height());
-
-    if right <= left || bottom <= top {
-        return None;
-    }
-
-    let local = Params {
-        min_size: (size / config.size_tolerance).max(f32::from(detector.model().window)),
-        max_size: size * config.size_tolerance,
-        scale_factor: 1.1,
-        step: 1,
-        ..*params
-    };
+    let extent = config.search_scale * size;
     let predicted = track.square();
 
-    detector
-        .detect_in(image, (left, top, right - left, bottom - top), &local)
-        .into_iter()
-        .filter(|d| iou(predicted, (d.x, d.y, d.size)) > 0.25)
-        .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+    [2, 1].into_iter().find_map(|step| {
+        let local = Params {
+            min_size: (size / config.size_tolerance).max(f32::from(detector.model().window)),
+            max_size: size * config.size_tolerance,
+            scale_factor: 1.1,
+            step,
+            ..*params
+        };
+
+        detector
+            .detect_rolled(
+                image,
+                (cx, cy),
+                (extent, extent),
+                track.search_roll(),
+                &local,
+            )
+            .into_iter()
+            .filter(|d| iou(predicted, (d.x, d.y, d.size)) > 0.25)
+            .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+    })
 }
 
 #[cfg(test)]
@@ -425,8 +660,27 @@ mod tests {
             score: 1.0,
             view: View::Frontal,
             yaw_deg: 0.0,
+            roll_deg: 0.0,
             neighbors: 3,
         }
+    }
+
+    /// After a miss the search moves to a neighboring roll, and a hit there is adopted.
+    #[test]
+    fn recovers_roll_after_miss() {
+        let config = Config::default();
+        let mut track = Track::new(0, &detection(100.0, 100.0, 50.0));
+        assert!(track.search_roll().abs() < f32::EPSILON);
+
+        track.miss(&config);
+        let tilted = Detection {
+            roll_deg: track.search_roll(),
+            ..detection(100.0, 100.0, 50.0)
+        };
+        track.correct(&tilted, &config);
+
+        assert!((track.report().roll_deg - 20.0).abs() < 1e-3);
+        assert!((track.search_roll() - 20.0).abs() < 1e-3);
     }
 
     /// A track fed with a steadily moving face learns its velocity and predicts ahead.

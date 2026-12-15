@@ -76,6 +76,7 @@ impl Cluster {
             score: self.seed.score,
             view: View::from_yaw(yaw_deg),
             yaw_deg,
+            roll_deg: 0.0,
             neighbors: self.count,
         }
     }

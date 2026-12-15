@@ -114,6 +114,8 @@ pub enum ModelError {
     BadMagic,
     /// The payload after the magic could not be decoded.
     Decode(postcard::Error),
+    /// The decoded layers do not fit together.
+    Shape,
 }
 
 impl fmt::Display for ModelError {
@@ -121,6 +123,7 @@ impl fmt::Display for ModelError {
         match self {
             Self::BadMagic => write!(f, "not a face cascade model (bad magic)"),
             Self::Decode(error) => write!(f, "corrupt face cascade model: {error}"),
+            Self::Shape => write!(f, "layer sizes of the pose model do not fit together"),
         }
     }
 }

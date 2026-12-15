@@ -47,6 +47,7 @@
 //! # }
 //! ```
 
+mod align;
 mod compiled;
 mod detect;
 pub mod eyes;
@@ -55,6 +56,9 @@ mod gray;
 mod integral;
 mod model;
 mod nms;
+pub mod pose;
+mod pupils;
+mod steady;
 pub mod track;
 
 pub use compiled::{CompiledCascade, CompiledFeature};

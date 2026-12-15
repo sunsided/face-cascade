@@ -2,8 +2,8 @@
 
 Fast multi-view face detection in Rust, written from scratch: no OpenCV, no GPU, no
 neural network runtime. It finds faces looking at the camera, turned halfway and in
-profile, reports a confidence and an approximate yaw for each, and follows them between
-frames with a Kalman filter. The same code runs natively and in the browser.
+profile, estimates yaw, pitch, roll and five landmarks for each, and follows them between
+frames, also when the head is tilted. The same code runs natively and in the browser.
 
 ```mermaid
 flowchart LR
@@ -15,7 +15,8 @@ flowchart LR
   root --> p[profile, both sides]
   f & h & p --> nms[cluster and merge]
   nms --> track[Kalman tracker]
-  track --> out[boxes, confidence, yaw]
+  track --> pose[pose estimator: angles, landmarks, exact box]
+  pose --> out[steady boxes, confidence, head pose]
 ```
 
 ## How it works
@@ -40,6 +41,14 @@ images, rectangle features, a boosted rejection cascade), with these changes:
 - **Tracking.** `facecascade::track::Tracker` keeps one constant-velocity Kalman filter
   per face ([`minikalman`](https://crates.io/crates/minikalman)) and searches only
   around the predictions. A full-frame scan runs every few frames to pick up new faces.
+- **Tilted heads.** The cascades only know upright faces, so the tracker turns each search
+  region upright by the head's roll. Full scans take turns through 0, ±30 and ±60 degrees.
+- **Head pose.** A small fully connected network (`facecascade::pose`, evaluated with a few
+  lines of plain Rust) reads angles, landmarks and the exact box off the 24x24 patch. On
+  larger faces the pupils are then located in the full image and set the roll. Angles are
+  learned from landmarks, not from measured 3D poses, and describe the head, not the gaze.
+- **Steady boxes.** Each face is aligned with its image in the previous frame to a fraction
+  of a pixel; the estimator only corrects the slow drift.
 
 ## Workspace
 
@@ -48,7 +57,7 @@ images, rectangle features, a boosted rejection cascade), with these changes:
 | `crates/facecascade` | The detector and tracker library. Depends on `serde`, `postcard` and `minikalman` only. |
 | `crates/train` | `fc-train`: data preparation, training, evaluation and a still-image test tool. |
 | `crates/app` | The egui demo: camera selection, live overlay, settings. Native and WebAssembly. |
-| `models/default.fcm` | The trained model the demo embeds. |
+| `models/` | The trained models the demo embeds: faces, eyes and head pose. |
 
 ## Using the library
 
@@ -102,6 +111,18 @@ fc-train detect photo.jpg --out detections.png
 tenth image for validation. `train` boosts the root and the three branches; each stage
 mines new false positives from the training images with the cascade so far.
 
+Part of the patches and scenes go through a simulation of cheap cameras in bad light (side
+light, gamma, under-exposure, noise, JPEG), faces looking up or down get extra copies, and
+tilted faces are turned upright. `eval --degrade` measures a model under the same
+conditions. The bundled `default.fcm` was still trained without all this.
+
+The head pose estimator is trained straight from the images:
+
+```sh
+fc-train train-pose --images WIDER_train/images --labels label.txt \
+    --attributes wider_face_split/wider_face_train_bbx_gt.txt --out models/pose.fcm
+```
+
 The eye locator is a second, single cascade. `prepare-eyes` cuts eye patches (mirrored so
 that every eye looks like the image-left one) and uses the rest of each face as
 background; `train --single` trains it without root and branches:
@@ -113,8 +134,7 @@ fc-train train --single --data data-eyes --out models/eyes.fcm --stage-hit 0.99 
     --stage-fpr 0.4 --max-stages 9 --target-fpr 2e-4
 ```
 
-The demo searches each face for its eyes, draws them, derives the head roll from them
-and weighs the face's confidence by how many eyes it finds where the pose says they
+The demo searches each face for its eyes, draws them and weighs the face's confidence by how many eyes it finds where the pose says they
 should be. Camera frames wider than the chosen working width (960 px by default) are
 shrunk before detection, which keeps large sensors as fast as small ones.
 

@@ -5,6 +5,7 @@
 //!   wider[WIDER FACE + landmarks] --> prepare
 //!   prepare --> data[train.fcd / val.fcd]
 //!   data --> train
+//!   wider --> train-pose --> pose[pose.fcm]
 //!   train --> model[model.fcm]
 //!   model --> eval & detect
 //! ```
@@ -18,6 +19,7 @@ mod eyes;
 mod features;
 mod mine;
 mod patch;
+mod pose;
 mod prepare;
 mod samples;
 mod train;

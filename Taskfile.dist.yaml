@@ -49,6 +49,15 @@ tasks:
         cargo run --release -p facecascade-train -- train --single --data data-eyes
         --out models/eyes.fcm --stage-hit 0.99 --stage-fpr 0.4 --max-stages 9 --target-fpr 2e-4
 
+  train-pose:
+    desc: Train models/pose.fcm from WIDER FACE (set WIDER to the dataset directory)
+    cmds:
+      - >-
+        cargo run --release -p facecascade-train -- train-pose
+        --images {{.WIDER}}/WIDER_train/images
+        --labels {{.WIDER}}/label.txt
+        --attributes {{.WIDER}}/wider_face_split/wider_face_train_bbx_gt.txt
+
   eval:
     desc: Recall and false positives on held-out images
     cmds:

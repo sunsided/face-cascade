@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions, Vec2};
 use facecascade::eyes::{EyeFinder, Eyes};
+use facecascade::pose::PoseEstimator;
 use facecascade::track::{TrackedFace, Tracker};
-use facecascade::{Detection, Detector, GrayImage, Model, Params};
+use facecascade::{Detection, Detector, GrayImage, Model, Params, View};
 
 use crate::camera::{Cameras, Frame};
 use crate::clock::now_ms;
@@ -16,6 +17,9 @@ const MODEL: &[u8] = include_bytes!("../../../models/default.fcm");
 
 /// The eye locator shipped with the app.
 const EYE_MODEL: &[u8] = include_bytes!("../../../models/eyes.fcm");
+
+/// The head pose estimator shipped with the app.
+const POSE_MODEL: &[u8] = include_bytes!("../../../models/pose.fcm");
 
 /// Weight of the newest sample in the smoothed timing figures.
 const TIMING_SMOOTHING: f64 = 0.1;
@@ -90,6 +94,12 @@ pub struct App {
     texture: Option<TextureHandle>,
     /// Finds the eyes inside each face.
     eye_finder: EyeFinder,
+    /// Measures faces found without the tracker, which has its own copy.
+    pose_estimator: PoseEstimator,
+    /// Yaw and pitch in degrees measured while the user looked straight at the camera.
+    ///
+    /// Every face is measured with an offset of its own, which is subtracted for display.
+    straight: (f32, f32),
     /// Faces below this confidence (after weighing, if enabled) are not drawn.
     min_shown: f32,
     /// Faces found in the frame on screen, each with its eyes.
@@ -111,10 +121,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let model = Model::from_bytes(MODEL).expect("the bundled model is valid");
         let eye_model = Model::from_bytes(EYE_MODEL).expect("the bundled eye model is valid");
+        let pose_estimator =
+            PoseEstimator::from_bytes(POSE_MODEL).expect("the bundled pose model is valid");
 
         Self {
             detector: Detector::new(model),
-            tracker: Tracker::default(),
+            tracker: Tracker::default().with_estimator(pose_estimator.clone()),
             params: Params {
                 min_size: 64.0,
                 ..Params::default()
@@ -131,6 +143,8 @@ impl App {
             still: false,
             texture: None,
             eye_finder: EyeFinder::new(eye_model),
+            pose_estimator,
+            straight: (0.0, 0.0),
             min_shown: 0.3,
             faces: Vec::new(),
             stats: Stats::default(),
@@ -251,7 +265,7 @@ impl App {
             detections
                 .iter()
                 .zip(0..)
-                .map(|(d, id)| untracked(d, id))
+                .map(|(d, id)| untracked(d, &self.pose_estimator, &gray, id))
                 .collect()
         };
 
@@ -270,7 +284,10 @@ impl App {
             return (face, Eyes::default());
         }
 
-        let eyes = self.eye_finder.find(gray, (face.x, face.y, face.size));
+        let eyes = self
+            .eye_finder
+            .find(gray, (face.x, face.y, face.size), face.roll_deg);
+
         face.confidence = eyes.weigh(face.confidence, face.yaw_deg);
 
         (face, eyes)
@@ -307,6 +324,8 @@ impl App {
         ui.checkbox(&mut self.steps.eye_check, "weigh confidence by eyes");
         ui.add(egui::Slider::new(&mut self.min_shown, 0.0..=0.99).text("min shown confidence"));
 
+        self.straight_controls(ui);
+
         if self.still && before != (self.params, self.steps) {
             self.detect_still();
         }
@@ -319,6 +338,31 @@ impl App {
         for message in self.cameras.error().iter().chain(&self.file_error) {
             ui.colored_label(Color32::LIGHT_RED, message);
         }
+    }
+
+    /// Buttons that make the current head pose of the most confident face the straight one.
+    fn straight_controls(&mut self, ui: &mut egui::Ui) {
+        let current = self
+            .shown()
+            .max_by(|(a, _), (b, _)| a.confidence.total_cmp(&b.confidence))
+            .map(|(face, _)| (face.yaw_deg, face.pitch_deg.unwrap_or_default()));
+
+        ui.horizontal(|ui| {
+            let set = ui
+                .add_enabled(
+                    current.is_some(),
+                    egui::Button::new("I am looking straight"),
+                )
+                .on_hover_text("Look at the camera and click to zero yaw and pitch for your face.");
+
+            if let Some(pose) = current.filter(|_| set.clicked()) {
+                self.straight = pose;
+            }
+
+            if ui.button("Reset").clicked() {
+                self.straight = (0.0, 0.0);
+            }
+        });
     }
 
     /// Camera combo box and start/stop buttons.
@@ -419,8 +463,15 @@ impl App {
         painter.image(texture.id(), viewport.rect, uv, Color32::WHITE);
 
         for (face, eyes) in self.shown() {
-            draw_face(&painter, &viewport, face, eyes.roll_deg());
-            draw_eyes(&painter, &viewport, eyes);
+            let yaw_deg = face.yaw_deg - self.straight.0;
+            let face = TrackedFace {
+                yaw_deg,
+                pitch_deg: face.pitch_deg.map(|pitch| pitch - self.straight.1),
+                view: View::from_yaw(yaw_deg),
+                ..*face
+            };
+            draw_face(&painter, &viewport, &face);
+            draw_eyes(&painter, &viewport, &face, eyes);
         }
     }
 
@@ -432,17 +483,28 @@ impl App {
     }
 }
 
-/// Presents a plain detection in the shape of a tracked face, for display without tracking.
-fn untracked(detection: &Detection, id: u64) -> TrackedFace {
+/// Measures a plain detection and presents it as a tracked face, for display without tracking.
+fn untracked(
+    detection: &Detection,
+    estimator: &PoseEstimator,
+    gray: &GrayImage,
+    id: u64,
+) -> TrackedFace {
+    let square = (detection.x, detection.y, detection.size);
+    let shape = estimator.estimate(gray, square, detection.roll_deg);
+
     TrackedFace {
         id,
-        x: detection.x,
-        y: detection.y,
-        size: detection.size,
+        x: shape.center.0 - shape.size / 2.0,
+        y: shape.center.1 - shape.size / 2.0,
+        size: shape.size,
         vx: 0.0,
         vy: 0.0,
-        yaw_deg: detection.yaw_deg,
-        view: detection.view,
+        yaw_deg: shape.pose.yaw_deg,
+        pitch_deg: Some(shape.pose.pitch_deg),
+        roll_deg: shape.pose.roll_deg,
+        landmarks: Some(shape.landmarks),
+        view: View::from_yaw(shape.pose.yaw_deg),
         confidence: detection.confidence,
         misses: 0,
     }

@@ -6,7 +6,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use facecascade::{Detector, GrayImage, Model, Params};
 
-use crate::{eval, eyes, prepare, train};
+use crate::{eval, eyes, pose, prepare, train};
 
 /// Train, evaluate and try out `facecascade` models.
 #[derive(Debug, Parser)]
@@ -26,6 +26,8 @@ enum Command {
     PrepareEyes(eyes::Args),
     /// Train a model from prepared data.
     Train(train::Args),
+    /// Train the head pose estimator directly from WIDER FACE.
+    TrainPose(pose::Args),
     /// Measure recall and false positives on held-out images.
     Eval(eval::Args),
     /// Run a model on one image and write a copy with the detections drawn in.
@@ -62,6 +64,7 @@ impl Cli {
             Command::Prepare(args) => prepare::run(&args),
             Command::PrepareEyes(args) => eyes::run(&args),
             Command::Train(args) => train::run(&args),
+            Command::TrainPose(args) => pose::run(&args),
             Command::Eval(args) => eval::run(&args),
             Command::Detect(args) => detect(&args),
         }

@@ -24,6 +24,9 @@ const MARGIN: f32 = 0.1;
 /// Eyes are only accepted in the upper part of the face box, down to this fraction of its side.
 const LOWEST_EYE: f32 = 0.62;
 
+/// Largest eye patch searched for, as a multiple of the expected one.
+const LARGEST_PATCH: f32 = 1.3;
+
 /// An eye on the left of the image must lie left of this fraction of the face box; mirrored for the right.
 const FARTHEST_ACROSS: f32 = 0.66;
 
@@ -100,16 +103,29 @@ impl EyeFinder {
 
     /// Searches the face box `(x, y, size)` of `image` for its eyes.
     ///
-    /// The surroundings of the box are resampled so that an eye patch is exactly
+    /// The box is the one around the upright head; `roll_deg` is how far the head is
+    /// tilted clockwise on screen. "Left" and "right" refer to the upright head.
+    ///
+    /// The upper part of the box is turned upright and resampled so that an eye patch is exactly
     /// one detection window, which makes the search a few thousand windows at most
     /// regardless of the face size.
-    pub fn find(&mut self, image: &GrayImage, face: (f32, f32, f32)) -> Eyes {
+    pub fn find(&mut self, image: &GrayImage, face: (f32, f32, f32), roll_deg: f32) -> Eyes {
         let (x, y, size) = face;
         let window = f32::from(self.detector.model().window);
-        let left = (x - MARGIN * size).max(0.0) as usize;
-        let top = (y - MARGIN * size).max(0.0) as usize;
-        let extent = ((1.0 + 2.0 * MARGIN) * size) as usize;
-        let crop = image.crop(left, top, extent, extent);
+        // The region in face sizes relative to the box; patches reach half their side below an eye.
+        let across = 1.0 + 2.0 * MARGIN;
+        let down = MARGIN + LOWEST_EYE + LARGEST_PATCH / FACE_PER_REACH / 2.0;
+        let center = (x + size / 2.0, y + size / 2.0);
+        let (sin, cos) = roll_deg.to_radians().sin_cos();
+        let shift = (down / 2.0 - MARGIN - 0.5) * size;
+        let crop = image.rotated(
+            (center.0 - shift * sin, center.1 + shift * cos),
+            (across * size) as usize,
+            (down * size) as usize,
+            1.0,
+            roll_deg,
+        );
+        let (left, top) = (x - MARGIN * size, y - MARGIN * size);
         let factor = window * FACE_PER_REACH / size;
         let width = (crop.width() as f32 * factor) as usize;
         let height = (crop.height() as f32 * factor) as usize;
@@ -121,31 +137,40 @@ impl EyeFinder {
         let region = crop.shrunk(width, height);
         let params = Params {
             min_size: window,
-            max_size: window * 1.3,
+            max_size: window * LARGEST_PATCH,
             scale_factor: 1.12,
-            step: 1,
+            step: 2,
             min_confidence: 0.0,
             ..Params::default()
         };
-        let to_image = |candidate: &Candidate| {
-            let center = candidate.size / 2.0;
+        let to_upright = |candidate: &Candidate| {
+            let half = candidate.size / 2.0;
 
             Candidate {
-                x: left as f32 + (candidate.x + center) / factor,
-                y: top as f32 + (candidate.y + center) / factor,
+                x: left + (candidate.x + half) / factor,
+                y: top + (candidate.y + half) / factor,
                 ..*candidate
+            }
+        };
+        let to_image = |eye: Eye| {
+            let (u, v) = (eye.x - center.0, eye.y - center.1);
+
+            Eye {
+                x: center.0 + u * cos - v * sin,
+                y: center.1 + u * sin + v * cos,
+                ..eye
             }
         };
         let hits: Vec<Candidate> = self
             .detector
             .candidates(&region, &params)
             .iter()
-            .map(to_image)
+            .map(to_upright)
             .collect();
 
         Eyes {
-            left: best_eye(&hits, face, true),
-            right: best_eye(&hits, face, false),
+            left: best_eye(&hits, face, true).map(to_image),
+            right: best_eye(&hits, face, false).map(to_image),
         }
     }
 }

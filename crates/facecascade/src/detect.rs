@@ -75,6 +75,11 @@ pub struct Detection {
     /// A confidence-weighted blend of the nominal angles of all pose branches that
     /// fired on this face, so treat it as accurate to about 15 to 20 degrees.
     pub yaw_deg: f32,
+    /// In-plane rotation the face was searched at, in degrees, clockwise on screen.
+    ///
+    /// Zero unless it comes from [`Detector::detect_rolled`]. The box is the square
+    /// around the same center, not the rotated one.
+    pub roll_deg: f32,
     /// Number of raw windows merged into this detection.
     pub neighbors: u32,
 }
@@ -181,6 +186,58 @@ impl Detector {
         for detection in &mut detections {
             detection.x += region.0 as f32;
             detection.y += region.1 as f32;
+        }
+
+        detections
+    }
+
+    /// Detects faces tilted clockwise by about `roll_deg` around `center`.
+    ///
+    /// The cascades only know upright faces, so a `size` (width, height) cut around
+    /// `center` is turned upright first. Detections are reported in the coordinates of
+    /// `image`. Faces within about 15 degrees of `roll_deg` are found.
+    pub fn detect_rolled(
+        &mut self,
+        image: &GrayImage,
+        center: (f32, f32),
+        size: (f32, f32),
+        roll_deg: f32,
+        params: &Params,
+    ) -> Vec<Detection> {
+        let window = f32::from(self.model.window);
+        let mut shrink = 1.0;
+        let mut half: Option<GrayImage> = None;
+
+        // Turning pixels the pyramid would average away anyway is wasted work.
+        while params.min_size / (window * shrink) >= 2.0 {
+            half = Some(half.as_ref().unwrap_or(image).halved());
+            shrink *= 2.0;
+        }
+
+        let (width, height) = (size.0 / shrink, size.1 / shrink);
+        let upright = half.as_ref().unwrap_or(image).rotated(
+            (center.0 / shrink, center.1 / shrink),
+            width as usize,
+            height as usize,
+            1.0,
+            roll_deg,
+        );
+        let params = Params {
+            min_size: params.min_size / shrink,
+            max_size: params.max_size / shrink,
+            ..*params
+        };
+        let (sin, cos) = roll_deg.to_radians().sin_cos();
+        let mut detections = self.detect(&upright, &params);
+
+        for detection in &mut detections {
+            let half = detection.size / 2.0;
+            let u = (detection.x + half - upright.width() as f32 / 2.0) * shrink;
+            let v = (detection.y + half - upright.height() as f32 / 2.0) * shrink;
+            detection.size *= shrink;
+            detection.x = center.0 + u * cos - v * sin - detection.size / 2.0;
+            detection.y = center.1 + u * sin + v * cos - detection.size / 2.0;
+            detection.roll_deg = roll_deg;
         }
 
         detections

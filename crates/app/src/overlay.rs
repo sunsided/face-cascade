@@ -1,7 +1,8 @@
 //! Drawing of the video frame and the detection overlays.
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2, emath::Rot2};
 use facecascade::eyes::Eyes;
+use facecascade::pose::NOSE;
 use facecascade::track::TrackedFace;
 
 /// Maps image pixels to screen points for a frame shown inside a panel.
@@ -37,36 +38,49 @@ fn confidence_color(confidence: f32) -> Color32 {
     Color32::from_rgb(red, green, 60)
 }
 
-/// Draws one tracked face: its box, a pointer showing the yaw and a caption.
+/// Draws one tracked face: its box tilted with the head, a pointer along the nose and a caption.
 ///
-/// The pointer starts at the box center and extends toward the side the face is
-/// turned to, reaching the box edge at 90 degrees. Faces coasting on prediction
-/// alone (no detection in this frame) are drawn thinner. The caption also shows
-/// the in-plane rotation when `roll_deg` is known.
-pub fn draw_face(
-    painter: &egui::Painter,
-    viewport: &Viewport,
-    face: &TrackedFace,
-    roll_deg: Option<f32>,
-) {
+/// The pointer is the facing direction projected onto the image. It starts at the box
+/// nose tip, or the box center if unknown, and is half a box long at 90 degrees. Faces coasting on prediction alone
+/// (no detection in this frame) are drawn thinner.
+pub fn draw_face(painter: &egui::Painter, viewport: &Viewport, face: &TrackedFace) {
     let color = confidence_color(face.confidence);
     let width = if face.misses == 0 { 3.0 } else { 1.0 };
     let min = viewport.to_screen(face.x, face.y);
     let rect = Rect::from_min_size(min, Vec2::splat(face.size * viewport.scale));
+    let tilt = Rot2::from_angle(face.roll_deg.to_radians());
+    let on_screen = |point: Pos2| rect.center() + tilt * (point - rect.center());
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
 
-    painter.rect_stroke(rect, 4.0, Stroke::new(width, color), StrokeKind::Inside);
+    painter.add(Shape::closed_line(
+        corners.map(on_screen).to_vec(),
+        Stroke::new(width, color),
+    ));
 
-    let reach = face.yaw_deg.to_radians().sin() * rect.width() / 2.0;
-    let tip = rect.center() + Vec2::new(reach, 0.0);
-    painter.line_segment([rect.center(), tip], Stroke::new(3.0, Color32::WHITE));
+    let yaw = face.yaw_deg.to_radians();
+    let pitch = face.pitch_deg.unwrap_or_default().to_radians();
+    let facing = Vec2::new(yaw.sin() * pitch.cos(), -pitch.sin()) * rect.width() / 2.0;
+    let nose = face.landmarks.map_or(rect.center(), |landmarks| {
+        viewport.to_screen(landmarks[NOSE].0, landmarks[NOSE].1)
+    });
+    let tip = nose + tilt * facing;
+    painter.line_segment([nose, tip], Stroke::new(3.0, Color32::WHITE));
     painter.circle_filled(tip, 5.0, Color32::WHITE);
 
-    let roll = roll_deg.map_or_else(String::new, |roll| format!("  roll {roll:+.0}°"));
+    let pitch = face
+        .pitch_deg
+        .map_or_else(String::new, |pitch| format!("  pitch {pitch:+.0}°"));
     let caption = format!(
-        "#{}  {:.0}%  yaw {:+.0}°{roll}  {:?}",
+        "#{}  {:.0}%  yaw {:+.0}°{pitch}  roll {:+.0}°  {:?}",
         face.id,
         face.confidence * 100.0,
         face.yaw_deg,
+        face.roll_deg,
         face.view
     );
     let anchor = rect.left_top() - Vec2::new(0.0, 4.0);
@@ -79,16 +93,19 @@ pub fn draw_face(
     painter.galley(background.min + Vec2::splat(3.0), galley, Color32::WHITE);
 }
 
-/// Marks the located eyes with rings whose opacity follows their confidence.
-pub fn draw_eyes(painter: &egui::Painter, viewport: &Viewport, eyes: &Eyes) {
-    for eye in eyes.left.iter().chain(&eyes.right) {
+/// Marks the eyes with rings whose opacity follows the eye locator's confidence.
+///
+/// The rings sit on the face's smoothed landmarks where available; the located
+/// positions themselves are not filtered over time.
+pub fn draw_eyes(painter: &egui::Painter, viewport: &Viewport, face: &TrackedFace, eyes: &Eyes) {
+    for (index, eye) in [eyes.left, eyes.right].into_iter().enumerate() {
+        let Some(eye) = eye else {
+            continue;
+        };
+        let (x, y) = face.landmarks.map_or((eye.x, eye.y), |marks| marks[index]);
         let alpha = (80.0 + 175.0 * eye.confidence.clamp(0.0, 1.0)) as u8;
         let color = Color32::from_rgba_unmultiplied(80, 200, 255, alpha);
 
-        painter.circle_stroke(
-            viewport.to_screen(eye.x, eye.y),
-            6.0,
-            Stroke::new(2.0, color),
-        );
+        painter.circle_stroke(viewport.to_screen(x, y), 6.0, Stroke::new(2.0, color));
     }
 }

@@ -128,6 +128,59 @@ impl GrayImage {
         }
     }
 
+    /// Cuts a `width` x `height` image centered on `center` out of this one, turned by `roll_deg`.
+    ///
+    /// The cut is turned clockwise on screen, so content that is tilted clockwise by
+    /// `roll_deg` comes out upright. Neighboring output pixels are `spacing` image pixels
+    /// apart and sampled bilinearly; outside the image the border repeats.
+    #[must_use]
+    pub fn rotated(
+        &self,
+        center: (f32, f32),
+        width: usize,
+        height: usize,
+        spacing: f32,
+        roll_deg: f32,
+    ) -> Self {
+        if self.width == 0 || self.height == 0 {
+            return Self::default();
+        }
+
+        let (sin, cos) = roll_deg.to_radians().sin_cos();
+        let (max_x, max_y) = ((self.width - 1) as f32, (self.height - 1) as f32);
+        let mut data = Vec::with_capacity(width * height);
+
+        for row in 0..height {
+            let v = (row as f32 + 0.5 - height as f32 / 2.0) * spacing;
+
+            for column in 0..width {
+                let u = (column as f32 + 0.5 - width as f32 / 2.0) * spacing;
+                let x = (center.0 + u * cos - v * sin - 0.5).clamp(0.0, max_x);
+                let y = (center.1 + u * sin + v * cos - 0.5).clamp(0.0, max_y);
+                data.push(self.bilinear(x, y));
+            }
+        }
+
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    /// Bilinear sample at pixel-index coordinates that lie inside the image.
+    fn bilinear(&self, x: f32, y: f32) -> u8 {
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
+        let fx = ((x - x0 as f32) * 256.0) as u32;
+        let fy = ((y - y0 as f32) * 256.0) as u32;
+        let (top, bottom) = (y0 * self.width, y1 * self.width);
+        let a = lerp(self.data[top + x0], self.data[top + x1], fx);
+        let b = lerp(self.data[bottom + x0], self.data[bottom + x1], fx);
+
+        ((a * (256 - fy) + b * fy + (1 << 15)) >> 16) as u8
+    }
+
     /// Returns the image flipped left to right.
     #[must_use]
     pub fn mirrored(&self) -> Self {
@@ -278,6 +331,18 @@ mod tests {
         let small = image.shrunk(3, 2);
 
         assert_eq!(small.data(), &[93; 6]);
+    }
+
+    /// Content on the axis pointing down-right comes out level after a 90 degree turn.
+    #[test]
+    fn rotation_levels_clockwise_tilt() {
+        let mut data = vec![0; 25];
+        data[4 * 5 + 2] = 200;
+        let image = GrayImage::new(5, 5, data).unwrap();
+        let level = image.rotated((2.5, 2.5), 5, 5, 1.0, 90.0);
+
+        assert!(level.data()[2 * 5 + 4] > 195);
+        assert_eq!(image.rotated((2.5, 2.5), 5, 5, 1.0, 0.0), image);
     }
 
     /// Mirroring twice is the identity and mirroring once swaps the columns.
