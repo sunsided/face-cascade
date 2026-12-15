@@ -1,0 +1,19 @@
+[package]
+name = "facecascade"
+description = "Fast multi-view face detection with boosted Haar cascades, pose and confidence. No OpenCV."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+keywords = ["face-detection", "haar", "cascade", "adaboost", "computer-vision"]
+categories = ["computer-vision", "wasm"]
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+minikalman = "0.9"
+
+[lints]
+workspace = true

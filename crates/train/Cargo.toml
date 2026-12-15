@@ -1,0 +1,26 @@
+[package]
+name = "facecascade-train"
+description = "Trainer and evaluation tools for facecascade models."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "fc-train"
+path = "src/main.rs"
+
+[dependencies]
+facecascade.workspace = true
+serde = { workspace = true, features = ["std"] }
+postcard = { workspace = true, features = ["use-std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rayon = "1"
+clap = { version = "4", features = ["derive"] }
+fastrand = "2"
+anyhow = "1"
+
+[lints]
+workspace = true

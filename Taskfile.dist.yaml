@@ -1,0 +1,47 @@
+version: "3"
+
+vars:
+  WIDER: '{{.WIDER | default "../data/wider"}}'
+
+tasks:
+  lint:
+    desc: Format check and clippy
+    cmds:
+      - cargo fmt --all --check
+      - cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    desc: Run all tests
+    cmds:
+      - cargo test --workspace
+
+  prepare:
+    desc: Cut training data out of WIDER FACE (set WIDER to the dataset directory)
+    cmds:
+      - >-
+        cargo run --release -p facecascade-train -- prepare
+        --images {{.WIDER}}/WIDER_train/images
+        --labels {{.WIDER}}/label.txt
+        --attributes {{.WIDER}}/wider_face_split/wider_face_train_bbx_gt.txt
+        --out data
+
+  train:
+    desc: Train models/default.fcm from the prepared data
+    cmds:
+      - cargo run --release -p facecascade-train -- train --stage-hit 0.99 --root-stages 2
+
+  eval:
+    desc: Recall and false positives on held-out images
+    cmds:
+      - cargo run --release -p facecascade-train -- eval --images {{.WIDER}}/WIDER_train/images
+
+  app:
+    desc: Run the native demo
+    cmds:
+      - cargo run --release -p facecascade-app
+
+  web:
+    desc: Serve the web demo locally
+    dir: crates/app
+    cmds:
+      - trunk serve --release
