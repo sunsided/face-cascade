@@ -58,7 +58,7 @@ impl Frame {
         for row in y..y + size {
             let start = (row * self.width + x) * 4;
 
-            for pixel in self.rgba[start..start + size * 4].chunks_exact(4) {
+            for pixel in self.rgba[start..start + size * 4].as_chunks::<4>().0 {
                 for (sum, &value) in sums.iter_mut().zip(pixel) {
                     *sum += u32::from(value);
                 }

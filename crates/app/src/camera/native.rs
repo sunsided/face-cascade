@@ -210,12 +210,16 @@ fn decode(bytes: &[u8], format: FrameFormat, width: usize, height: usize) -> Res
         }
         FrameFormat::YUYV => yuyv_to_rgba(bytes),
         FrameFormat::RAWRGB => bytes
-            .chunks_exact(3)
-            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
             .collect(),
         FrameFormat::RAWBGR => bytes
-            .chunks_exact(3)
-            .flat_map(|p| [p[2], p[1], p[0], 255])
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[b, g, r]| [r, g, b, 255])
             .collect(),
         FrameFormat::GRAY => bytes.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         FrameFormat::NV12 => nv12_to_rgba(bytes, width, height),
@@ -250,8 +254,10 @@ fn yuv_to_rgba(y: u8, u: u8, v: u8) -> [u8; 4] {
 /// Converts packed YUYV 4:2:2 to RGBA.
 fn yuyv_to_rgba(bytes: &[u8]) -> Vec<u8> {
     bytes
-        .chunks_exact(4)
-        .flat_map(|p| [yuv_to_rgba(p[0], p[1], p[3]), yuv_to_rgba(p[2], p[1], p[3])])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[y0, u, y1, v]| [yuv_to_rgba(y0, u, v), yuv_to_rgba(y1, u, v)])
         .flatten()
         .collect()
 }
