@@ -13,6 +13,15 @@ use anyhow::Context;
 /// Read off contact sheets: a proxy of 0.55 is a full profile.
 const DEGREES_PER_TURN: f32 = 150.0;
 
+/// Slope that maps the sine-like nose offset of [`Face::pitch_deg`] to degrees.
+///
+/// The nose tip stands out of the plane through eyes and mouth by about half the
+/// eye-to-mouth distance, so it shifts by about `0.5 * tan(pitch)` of that distance.
+const DEGREES_PER_NOD: f32 = 115.0;
+
+/// Nose offset from the eye-mouth midpoint of a level face: the median over frontal WIDER faces.
+const LEVEL_NOD: f32 = 0.055;
+
 /// Side of the training square in eye-to-mouth distances, the median over WIDER boxes.
 const SIDE_PER_AXIS: f32 = 2.75;
 
@@ -103,6 +112,21 @@ impl Face {
         let (eyes, mouth, _) = self.axis()?;
 
         Some((mouth[0] - eyes[0]).atan2(mouth[1] - eyes[1]).to_degrees())
+    }
+
+    /// Approximate pitch in degrees, positive when looking up, if landmarks exist.
+    ///
+    /// Looking up moves the nose toward the eyes, looking down toward the mouth. An
+    /// open mouth looks a little like looking up, so single labels are noisy.
+    #[must_use]
+    pub fn pitch_deg(&self) -> Option<f32> {
+        let (eyes, mouth, length) = self.axis()?;
+        let nose = self.landmarks?[2];
+        let center = midpoint(eyes, mouth);
+        let along = [(mouth[0] - eyes[0]) / length, (mouth[1] - eyes[1]) / length];
+        let nod = ((nose[0] - center[0]) * along[0] + (nose[1] - center[1]) * along[1]) / length;
+
+        Some(((LEVEL_NOD - nod) * DEGREES_PER_NOD).clamp(-60.0, 60.0))
     }
 
     /// Pose proxy: sideways offset of the nose from the eye-mouth axis, in axis lengths.
@@ -245,6 +269,9 @@ mod tests {
         assert!(frontal.roll_deg().unwrap().abs() < 1e-3);
         assert!(frontal.turn().unwrap().abs() < 1e-3);
         assert!((turned.turn().unwrap() - 0.3).abs() < 1e-3);
+        assert!(frontal.pitch_deg().unwrap() > 0.0);
+        let down = parse_face(&line.replace("50 60", "50 70")).unwrap();
+        assert!(down.pitch_deg().unwrap() < -15.0);
         assert!(turned.square().0 < frontal.square().0);
         assert!(
             parse_face("1 2 3 4 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 0")

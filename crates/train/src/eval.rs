@@ -8,6 +8,7 @@ use rayon::prelude::*;
 
 use crate::cli::load_model;
 use crate::dataset::{Dataset, EvalFace, EvalImage};
+use crate::degrade::degrade;
 
 /// Overlap from which a detection counts as having found a face.
 const MATCH_IOU: f32 = 0.4;
@@ -36,6 +37,39 @@ pub struct Args {
     /// Minimum number of merged windows per detection.
     #[arg(long, default_value_t = 2)]
     min_neighbors: u32,
+    /// Send every image through the simulation of a cheap camera in bad light first.
+    #[arg(long)]
+    degrade: bool,
+}
+
+/// Pitch in degrees from which a face counts as looking up or down.
+const NODDING_DEG: f32 = 15.0;
+
+/// Annotated pose of a required face.
+#[derive(Debug, Clone, Copy)]
+struct Truth {
+    /// Yaw in degrees.
+    yaw: f32,
+    /// Pitch in degrees, positive when looking up.
+    pitch: f32,
+}
+
+impl Truth {
+    /// Columns of the report the face counts for: all, its yaw class and its pitch class if nodding.
+    fn columns(self) -> impl Iterator<Item = usize> {
+        let yaw = match self.yaw.abs() {
+            y if y < 25.0 => 1,
+            y if y < 55.0 => 2,
+            _ => 3,
+        };
+        let pitch = match self.pitch {
+            p if p > NODDING_DEG => Some(4),
+            p if p < -NODDING_DEG => Some(5),
+            _ => None,
+        };
+
+        [0, yaw].into_iter().chain(pitch)
+    }
 }
 
 /// How one detection or one required face turned out.
@@ -45,15 +79,15 @@ enum Outcome {
     Found {
         /// Confidence of the matching detection.
         confidence: f32,
-        /// Annotated yaw in degrees.
-        truth: f32,
+        /// Annotated pose.
+        truth: Truth,
         /// Detected yaw in degrees.
         estimate: f32,
     },
-    /// A required face with this yaw that no detection matched.
+    /// A required face with this pose that no detection matched.
     Missed {
-        /// Annotated yaw in degrees.
-        truth: f32,
+        /// Annotated pose.
+        truth: Truth,
     },
     /// A detection with this confidence far from every annotated face.
     False {
@@ -84,7 +118,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
         images.len(),
         total / images.len().max(1) as u32
     );
-    println!("conf   recall  frontal  half  profile  fp/image  yaw-err");
+    println!("conf   recall  frontal  half  profile  up     down   fp/image  yaw-err");
 
     for threshold in [0.0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99] {
         print_row(&outcomes, threshold, images.len());
@@ -105,6 +139,15 @@ fn evaluate_image(
         picture.height() as usize,
         picture.into_raw(),
     )?;
+    let gray = if args.degrade {
+        // Seeded by the image, so that every model sees the same degradation.
+        let seed = image.path.bytes().fold(0, |hash: u64, byte| {
+            hash.wrapping_mul(31).wrapping_add(u64::from(byte))
+        });
+        degrade(&gray, &mut fastrand::Rng::with_seed(seed))
+    } else {
+        gray
+    };
     let mut detector = Detector::new(model.clone());
     let params = Params {
         min_size: args.min_size * 0.8,
@@ -137,7 +180,7 @@ fn classify(detections: &[Detection], faces: &[EvalFace], min_size: f32) -> Vec<
             Some(index) => {
                 taken[index] = true;
 
-                if let Some(truth) = required_yaw(&faces[index], min_size) {
+                if let Some(truth) = required_pose(&faces[index], min_size) {
                     outcomes.push(Outcome::Found {
                         confidence: detection.confidence,
                         truth,
@@ -155,7 +198,7 @@ fn classify(detections: &[Detection], faces: &[EvalFace], min_size: f32) -> Vec<
     }
 
     for (face, _) in faces.iter().zip(&taken).filter(|(_, taken)| !**taken) {
-        if let Some(truth) = required_yaw(face, min_size) {
+        if let Some(truth) = required_pose(face, min_size) {
             outcomes.push(Outcome::Missed { truth });
         }
     }
@@ -163,28 +206,21 @@ fn classify(detections: &[Detection], faces: &[EvalFace], min_size: f32) -> Vec<
     outcomes
 }
 
-/// Yaw of a face if it must be found: annotated, upright and at least `min_size` large.
-fn required_yaw(face: &EvalFace, min_size: f32) -> Option<f32> {
+/// Pose of a face if it must be found: annotated, upright and at least `min_size` large.
+fn required_pose(face: &EvalFace, min_size: f32) -> Option<Truth> {
     face.yaw_deg
+        .zip(face.pitch_deg)
+        .map(|(yaw, pitch)| Truth { yaw, pitch })
         .filter(|_| face.required && face.square[2] >= min_size)
 }
 
 /// Prints recall, false positives and yaw error at one confidence threshold.
 fn print_row(outcomes: &[Outcome], threshold: f32, images: usize) {
-    // Found and total faces overall and for |yaw| below 25, below 55 and above.
-    let mut found = [0u32; 4];
-    let mut total = [0u32; 4];
+    // Found and total faces per column, see `Truth::columns`.
+    let mut found = [0u32; 6];
+    let mut total = [0u32; 6];
     let mut false_positives = 0u32;
     let mut yaw_error = 0.0f32;
-    let class = |yaw: f32| {
-        if yaw.abs() < 25.0 {
-            1
-        } else if yaw.abs() < 55.0 {
-            2
-        } else {
-            3
-        }
-    };
 
     for outcome in outcomes {
         match *outcome {
@@ -193,18 +229,15 @@ fn print_row(outcomes: &[Outcome], threshold: f32, images: usize) {
                 truth,
                 estimate,
             } => {
-                total[0] += 1;
-                total[class(truth)] += 1;
+                truth.columns().for_each(|column| total[column] += 1);
 
                 if confidence >= threshold {
-                    found[0] += 1;
-                    found[class(truth)] += 1;
-                    yaw_error += (truth - estimate).abs();
+                    truth.columns().for_each(|column| found[column] += 1);
+                    yaw_error += (truth.yaw - estimate).abs();
                 }
             }
             Outcome::Missed { truth } => {
-                total[0] += 1;
-                total[class(truth)] += 1;
+                truth.columns().for_each(|column| total[column] += 1);
             }
             Outcome::False { confidence } => false_positives += u32::from(confidence >= threshold),
         }
@@ -212,15 +245,15 @@ fn print_row(outcomes: &[Outcome], threshold: f32, images: usize) {
 
     let rate = |i: usize| f64::from(found[i]) / f64::from(total[i].max(1));
     println!(
-        "{threshold:<5.2}  {:.3}   {:.3}    {:.3} {:.3}    {:<8.3}  {:.1}   (n = {} / {} / {})",
+        "{threshold:<5.2}  {:.3}   {:.3}    {:.3} {:.3}    {:.3}  {:.3}  {:<8.3}  {:.1}   (n = {:?})",
         rate(0),
         rate(1),
         rate(2),
         rate(3),
+        rate(4),
+        rate(5),
         f64::from(false_positives) / images.max(1) as f64,
         yaw_error / found[0].max(1) as f32,
-        total[1],
-        total[2],
-        total[3]
+        &total[1..]
     );
 }

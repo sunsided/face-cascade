@@ -6,11 +6,26 @@ use facecascade::GrayImage;
 use rayon::prelude::*;
 
 use crate::dataset::{Dataset, EvalFace, EvalImage, FRONTAL, HALF, PROFILE, Scene};
-use crate::patch::{Cut, Mips};
+use crate::degrade::{between, degrade};
+use crate::patch::{Cut, Mips, WINDOW};
 use crate::wider::{Face, Labels, Quality, join_quality, read_labels};
 
 /// Largest in-plane rotation, in degrees, of faces used as positives.
 const MAX_ROLL_DEG: f32 = 18.0;
+
+/// Largest in-plane rotation, in degrees, of faces that are turned upright to serve as positives.
+const MAX_LEVELED_DEG: f32 = 70.0;
+
+/// Faces that look up or down by more than this many degrees get [`NOD_COPIES`] extra copies.
+const STRONG_NOD_DEG: f32 = 18.0;
+
+/// Extra jittered copies of faces that look up or down; they are rare in press photos.
+const NOD_COPIES: usize = 4;
+
+/// Share of jittered copies and of training scenes that go through the camera simulation.
+///
+/// Both need the same share: otherwise noise itself would tell faces from background.
+const DEGRADED_SHARE: f32 = 0.5;
 
 /// Pose proxy below which a face counts as frontal (see [`Face::turn`]).
 const FRONTAL_BELOW: f32 = 0.17;
@@ -44,7 +59,7 @@ pub struct Args {
     #[arg(long, default_value_t = 10)]
     val_every: usize,
     /// Jittered copies per frontal, half-profile and profile face.
-    #[arg(long, num_args = 3, default_values_t = [2, 3, 5])]
+    #[arg(long, num_args = 3, default_values_t = [3, 4, 6])]
     copies: Vec<usize>,
 }
 
@@ -139,7 +154,13 @@ fn harvest(args: &Args, labels: &Labels, validation: bool, seed: u64) -> Option<
         );
     }
 
-    harvest.scene = Some(shrink_scene(mips.base(), labels, args.scene_side));
+    let mut scene = shrink_scene(mips.base(), labels, args.scene_side);
+
+    if rng.f32() < DEGRADED_SHARE {
+        degrade_scene(&mut scene, &mut rng);
+    }
+
+    harvest.scene = Some(scene);
     harvest.eval = validation.then(|| eval_record(labels, args.min_face));
 
     Some(harvest)
@@ -157,16 +178,28 @@ pub fn load_gray(path: &Path) -> anyhow::Result<GrayImage> {
     Ok(GrayImage::new(width, height, picture.into_raw())?)
 }
 
-/// Whether a face is large, upright and annotated well enough to serve as a positive.
-pub fn usable(face: &Face, min_face: f32) -> bool {
+/// Sends the pixels of a scene through the camera simulation.
+fn degrade_scene(scene: &mut Scene, rng: &mut fastrand::Rng) {
+    let pixels = std::mem::take(&mut scene.pixels);
+    let image = GrayImage::new(scene.width as usize, scene.height as usize, pixels)
+        .expect("a scene holds one byte per pixel");
+    scene.pixels = degrade(&image, rng).data().to_vec();
+}
+
+/// Whether a face is large and annotated well enough to learn from, at any roll.
+pub fn clear(face: &Face, min_face: f32) -> bool {
     let large = face.bbox[2].max(face.bbox[3]) >= min_face;
+
+    large && face.quality.is_none_or(Quality::is_good)
+}
+
+/// Whether a face is large, upright and annotated well enough to serve as a positive as it is.
+pub fn usable(face: &Face, min_face: f32) -> bool {
     let upright = face
         .roll_deg()
         .is_some_and(|roll| roll.abs() <= MAX_ROLL_DEG);
 
-    let good = face.quality.is_none_or(Quality::is_good);
-
-    large && upright && good
+    upright && clear(face, min_face)
 }
 
 /// Pose sets a face with the given pose proxy belongs to.
@@ -181,6 +214,42 @@ fn pose_sets(turn: f32) -> impl Iterator<Item = usize> {
     (0..3).filter(move |&pose| member[pose])
 }
 
+/// Angle in radians at which a patch has to be cut to show the face upright.
+///
+/// Faces within [`MAX_ROLL_DEG`] keep their tilt, so that the detector tolerates some.
+/// `None` for faces tilted too far to be trusted.
+fn leveling_angle(face: &Face) -> Option<f32> {
+    let roll = face.roll_deg()?;
+
+    if roll.abs() <= MAX_ROLL_DEG {
+        Some(0.0)
+    } else {
+        // `Face::roll_deg` counts counter-clockwise, `Cut::angle` clockwise.
+        (roll.abs() <= MAX_LEVELED_DEG).then_some(-roll.to_radians())
+    }
+}
+
+/// Cuts a patch from a degraded copy of the face's surroundings.
+///
+/// The copy shows the face at a random size that a camera might see it at, because
+/// noise and JPEG blocks have a fixed size in camera pixels.
+fn cut_degraded(mips: &Mips, cut: &Cut, rng: &mut fastrand::Rng, out: &mut Vec<u8>) {
+    /// Side of the surroundings in patch sides; leaves room for any rotation.
+    const CONTEXT: f32 = 2.0;
+
+    let face_side = between(rng, 1.1, 4.0) * WINDOW as f32;
+    let side = (CONTEXT * face_side.min(cut.side.max(WINDOW as f32))) as usize;
+    let around = mips.square(cut.cx, cut.cy, CONTEXT * cut.side, side);
+    let local = Cut {
+        cx: side as f32 / 2.0,
+        cy: side as f32 / 2.0,
+        side: side as f32 / CONTEXT,
+        ..*cut
+    };
+
+    Mips::new(degrade(&around, rng)).cut(&local, out);
+}
+
 /// Cuts the jittered patches of one face into the pose sets it belongs to.
 fn cut_positives(
     args: &Args,
@@ -190,13 +259,24 @@ fn cut_positives(
     rng: &mut fastrand::Rng,
     positives: &mut [Vec<u8>; 3],
 ) {
-    let Some(turn) = face.turn().filter(|_| usable(face, args.min_face)) else {
+    let Some((turn, level)) = face
+        .turn()
+        .filter(|_| clear(face, args.min_face))
+        .zip(leveling_angle(face))
+    else {
         return;
     };
+    let nodding = face
+        .pitch_deg()
+        .is_some_and(|pitch| pitch.abs() > STRONG_NOD_DEG);
     let (cx, cy, side) = face.square();
 
     for pose in pose_sets(turn) {
-        let copies = if validation { 1 } else { args.copies[pose] };
+        let copies = if validation {
+            1
+        } else {
+            args.copies[pose] + if nodding { NOD_COPIES } else { 0 }
+        };
 
         for copy in 0..copies {
             // The first copy is exact; further copies are shifted, scaled and rotated a little.
@@ -211,10 +291,15 @@ fn cut_positives(
                 cx: cx + jitter(rng, 0.05) * side,
                 cy: cy + jitter(rng, 0.05) * side,
                 side: side * (1.0 + jitter(rng, 0.07)),
-                angle: jitter(rng, 0.12),
+                angle: level + jitter(rng, 0.12),
                 mirror: pose != FRONTAL && turn < 0.0,
             };
-            mips.cut(&cut, &mut positives[pose]);
+
+            if copy > 0 && rng.f32() < DEGRADED_SHARE {
+                cut_degraded(mips, &cut, rng, &mut positives[pose]);
+            } else {
+                mips.cut(&cut, &mut positives[pose]);
+            }
         }
     }
 }
@@ -250,6 +335,7 @@ fn eval_record(labels: &Labels, min_face: f32) -> EvalImage {
             EvalFace {
                 square: [cx - side / 2.0, cy - side / 2.0, side],
                 yaw_deg: face.yaw_deg(),
+                pitch_deg: face.pitch_deg(),
                 required: usable(face, min_face),
             }
         })

@@ -36,6 +36,8 @@ pub struct EvalFace {
     pub square: [f32; 3],
     /// Approximate yaw in degrees, if the face has landmarks.
     pub yaw_deg: Option<f32>,
+    /// Approximate pitch in degrees, positive when looking up, if the face has landmarks.
+    pub pitch_deg: Option<f32>,
     /// Whether the face is upright and annotated well enough to count as a miss if not found.
     pub required: bool,
 }

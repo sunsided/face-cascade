@@ -63,14 +63,35 @@ impl Mips {
     /// from the half-size copy at which they are about one pixel apart, so large
     /// faces are shrunk without aliasing. Pixels outside the image repeat the border.
     pub fn cut(&self, cut: &Cut, out: &mut Vec<u8>) {
-        let taps = (WINDOW * SUPERSAMPLE) as f32;
+        self.sample(cut, WINDOW, out);
+    }
+
+    /// Upright square of `side` image pixels around `(cx, cy)`, resampled to `pixels` squared.
+    #[must_use]
+    pub fn square(&self, cx: f32, cy: f32, side: f32, pixels: usize) -> GrayImage {
+        let cut = Cut {
+            cx,
+            cy,
+            side,
+            angle: 0.0,
+            mirror: false,
+        };
+        let mut data = Vec::with_capacity(pixels * pixels);
+        self.sample(&cut, pixels, &mut data);
+
+        GrayImage::new(pixels, pixels, data).expect("sampling yields pixels * pixels bytes")
+    }
+
+    /// Resamples the square described by `cut` to `pixels` x `pixels`, appending them to `out`.
+    fn sample(&self, cut: &Cut, pixels: usize, out: &mut Vec<u8>) {
+        let taps = (pixels * SUPERSAMPLE) as f32;
         let level = ((cut.side / taps).log2().floor().max(0.0) as usize).min(self.levels.len() - 1);
         let image = &self.levels[level];
         let shrink = 1.0 / (1u32 << level) as f32;
         let (sin, cos) = cut.angle.sin_cos();
 
-        for row in 0..WINDOW {
-            for column in 0..WINDOW {
+        for row in 0..pixels {
+            for column in 0..pixels {
                 let mut sum = 0.0;
 
                 for sub in 0..SUPERSAMPLE * SUPERSAMPLE {

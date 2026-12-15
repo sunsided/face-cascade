@@ -12,6 +12,7 @@
 mod boost;
 mod cli;
 mod dataset;
+mod degrade;
 mod eval;
 mod eyes;
 mod features;
