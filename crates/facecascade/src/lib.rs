@@ -49,6 +49,7 @@
 
 mod compiled;
 mod detect;
+pub mod eyes;
 mod feature;
 mod gray;
 mod integral;

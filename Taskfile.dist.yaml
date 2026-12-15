@@ -28,7 +28,26 @@ tasks:
   train:
     desc: Train models/default.fcm from the prepared data
     cmds:
-      - cargo run --release -p facecascade-train -- train --stage-hit 0.99 --root-stages 2
+      - >-
+        cargo run --release -p facecascade-train -- train --stage-hit 0.99 --stage-fpr 0.4
+        --root-fpr 0.05 --root-stages 2
+
+  prepare-eyes:
+    desc: Cut eye patches out of WIDER FACE (set WIDER to the dataset directory)
+    cmds:
+      - >-
+        cargo run --release -p facecascade-train -- prepare-eyes
+        --images {{.WIDER}}/WIDER_train/images
+        --labels {{.WIDER}}/label.txt
+        --attributes {{.WIDER}}/wider_face_split/wider_face_train_bbx_gt.txt
+        --out data-eyes
+
+  train-eyes:
+    desc: Train models/eyes.fcm from the prepared eye patches
+    cmds:
+      - >-
+        cargo run --release -p facecascade-train -- train --single --data data-eyes
+        --out models/eyes.fcm --stage-hit 0.99 --stage-fpr 0.4 --max-stages 9 --target-fpr 2e-4
 
   eval:
     desc: Recall and false positives on held-out images

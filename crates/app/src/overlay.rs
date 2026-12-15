@@ -1,6 +1,7 @@
 //! Drawing of the video frame and the detection overlays.
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use facecascade::eyes::Eyes;
 use facecascade::track::TrackedFace;
 
 /// Maps image pixels to screen points for a frame shown inside a panel.
@@ -40,8 +41,14 @@ fn confidence_color(confidence: f32) -> Color32 {
 ///
 /// The pointer starts at the box center and extends toward the side the face is
 /// turned to, reaching the box edge at 90 degrees. Faces coasting on prediction
-/// alone (no detection in this frame) are drawn thinner.
-pub fn draw_face(painter: &egui::Painter, viewport: &Viewport, face: &TrackedFace) {
+/// alone (no detection in this frame) are drawn thinner. The caption also shows
+/// the in-plane rotation when `roll_deg` is known.
+pub fn draw_face(
+    painter: &egui::Painter,
+    viewport: &Viewport,
+    face: &TrackedFace,
+    roll_deg: Option<f32>,
+) {
     let color = confidence_color(face.confidence);
     let width = if face.misses == 0 { 3.0 } else { 1.0 };
     let min = viewport.to_screen(face.x, face.y);
@@ -54,8 +61,9 @@ pub fn draw_face(painter: &egui::Painter, viewport: &Viewport, face: &TrackedFac
     painter.line_segment([rect.center(), tip], Stroke::new(3.0, Color32::WHITE));
     painter.circle_filled(tip, 5.0, Color32::WHITE);
 
+    let roll = roll_deg.map_or_else(String::new, |roll| format!("  roll {roll:+.0}°"));
     let caption = format!(
-        "#{}  {:.0}%  {:+.0}°  {:?}",
+        "#{}  {:.0}%  yaw {:+.0}°{roll}  {:?}",
         face.id,
         face.confidence * 100.0,
         face.yaw_deg,
@@ -69,4 +77,18 @@ pub fn draw_face(painter: &egui::Painter, viewport: &Viewport, face: &TrackedFac
 
     painter.rect_filled(background, 3.0, Color32::from_black_alpha(170));
     painter.galley(background.min + Vec2::splat(3.0), galley, Color32::WHITE);
+}
+
+/// Marks the located eyes with rings whose opacity follows their confidence.
+pub fn draw_eyes(painter: &egui::Painter, viewport: &Viewport, eyes: &Eyes) {
+    for eye in eyes.left.iter().chain(&eyes.right) {
+        let alpha = (80.0 + 175.0 * eye.confidence.clamp(0.0, 1.0)) as u8;
+        let color = Color32::from_rgba_unmultiplied(80, 200, 255, alpha);
+
+        painter.circle_stroke(
+            viewport.to_screen(eye.x, eye.y),
+            6.0,
+            Stroke::new(2.0, color),
+        );
+    }
 }

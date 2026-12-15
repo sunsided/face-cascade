@@ -3,15 +3,19 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions, Vec2};
+use facecascade::eyes::{EyeFinder, Eyes};
 use facecascade::track::{TrackedFace, Tracker};
 use facecascade::{Detection, Detector, GrayImage, Model, Params};
 
 use crate::camera::{Cameras, Frame};
 use crate::clock::now_ms;
-use crate::overlay::{Viewport, draw_face};
+use crate::overlay::{Viewport, draw_eyes, draw_face};
 
 /// The trained model shipped with the app.
 const MODEL: &[u8] = include_bytes!("../../../models/default.fcm");
+
+/// The eye locator shipped with the app.
+const EYE_MODEL: &[u8] = include_bytes!("../../../models/eyes.fcm");
 
 /// Weight of the newest sample in the smoothed timing figures.
 const TIMING_SMOOTHING: f64 = 0.1;
@@ -51,6 +55,15 @@ impl Stats {
     }
 }
 
+/// Optional steps of the detection pipeline, toggled in the side panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Steps {
+    /// Whether to track faces between frames instead of scanning every frame fully.
+    tracking: bool,
+    /// Whether to look for eyes and weigh each face's confidence by them.
+    eye_check: bool,
+}
+
 /// The demo application.
 pub struct App {
     /// The face detector with the bundled model.
@@ -63,18 +76,24 @@ pub struct App {
     cameras: Cameras,
     /// Identifier of the camera chosen in the combo box; empty for the default camera.
     selected: String,
+    /// Camera frames wider than this are shrunk before anything else happens to them.
+    max_width: usize,
     /// Whether to flip camera frames for a mirror-like preview.
     mirror: bool,
-    /// Whether to track faces between frames instead of scanning every frame fully.
-    tracking: bool,
+    /// Which optional detection steps are switched on.
+    steps: Steps,
     /// The frame on screen, kept to redo detection on a still image when settings change.
     frame: Frame,
     /// Whether the frame on screen is a dropped still image rather than live video.
     still: bool,
     /// GPU texture of the frame on screen.
     texture: Option<TextureHandle>,
-    /// Faces found in the frame on screen.
-    faces: Vec<TrackedFace>,
+    /// Finds the eyes inside each face.
+    eye_finder: EyeFinder,
+    /// Faces below this confidence (after weighing, if enabled) are not drawn.
+    min_shown: f32,
+    /// Faces found in the frame on screen, each with its eyes.
+    faces: Vec<(TrackedFace, Eyes)>,
     /// Performance figures.
     stats: Stats,
     /// Contents of the most recently dropped file, or why it could not be read, until processed.
@@ -88,9 +107,10 @@ impl App {
     ///
     /// # Panics
     ///
-    /// Panics if the bundled model is corrupt, which would be a build error.
+    /// Panics if a bundled model is corrupt, which would be a build error.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let model = Model::from_bytes(MODEL).expect("the bundled model is valid");
+        let eye_model = Model::from_bytes(EYE_MODEL).expect("the bundled eye model is valid");
 
         Self {
             detector: Detector::new(model),
@@ -101,11 +121,17 @@ impl App {
             },
             cameras: Cameras::new(&cc.egui_ctx),
             selected: String::new(),
+            max_width: 960,
             mirror: true,
-            tracking: true,
+            steps: Steps {
+                tracking: true,
+                eye_check: true,
+            },
             frame: Frame::default(),
             still: false,
             texture: None,
+            eye_finder: EyeFinder::new(eye_model),
+            min_shown: 0.3,
             faces: Vec::new(),
             stats: Stats::default(),
             dropped: Arc::default(),
@@ -118,6 +144,8 @@ impl App {
         let Some(mut frame) = self.cameras.poll() else {
             return;
         };
+
+        frame.shrink_to(self.max_width);
 
         if self.mirror {
             frame.mirror();
@@ -211,30 +239,49 @@ impl App {
         };
         let start = now_ms();
 
-        if self.tracking {
-            self.faces = self
+        let faces = if self.steps.tracking {
+            let faces = self
                 .tracker
                 .step(&mut self.detector, &gray, &self.params, dt);
             self.stats.full_scan = self.tracker.scanned_fully();
+            faces
         } else {
             let detections = self.detector.detect(&gray, &self.params);
-            self.faces = detections
+            self.stats.full_scan = true;
+            detections
                 .iter()
                 .zip(0..)
                 .map(|(d, id)| untracked(d, id))
-                .collect();
-            self.stats.full_scan = true;
+                .collect()
+        };
+
+        self.faces = faces
+            .into_iter()
+            .map(|face| self.check_eyes(&gray, face))
+            .collect();
+        self.stats.record_detect(now_ms() - start);
+    }
+
+    /// Looks for the eyes of a face and, if enabled, weighs its confidence by them.
+    ///
+    /// Faces that were only predicted in this frame are not searched.
+    fn check_eyes(&mut self, gray: &GrayImage, mut face: TrackedFace) -> (TrackedFace, Eyes) {
+        if !self.steps.eye_check || face.misses > 0 {
+            return (face, Eyes::default());
         }
 
-        self.stats.record_detect(now_ms() - start);
+        let eyes = self.eye_finder.find(gray, (face.x, face.y, face.size));
+        face.confidence = eyes.weigh(face.confidence, face.yaw_deg);
+
+        (face, eyes)
     }
 
     /// Searches the still image on screen from scratch.
     fn detect_still(&mut self) {
-        let tracking = std::mem::replace(&mut self.tracking, false);
+        let tracking = std::mem::replace(&mut self.steps.tracking, false);
         self.tracker.reset();
         self.detect(0.0);
-        self.tracking = tracking;
+        self.steps.tracking = tracking;
     }
 
     /// The side panel: camera choice, detection settings and figures.
@@ -244,7 +291,7 @@ impl App {
         ui.separator();
 
         ui.heading("Detection");
-        let before = self.params;
+        let before = (self.params, self.steps);
         ui.add(
             egui::Slider::new(&mut self.params.min_size, 24.0..=400.0)
                 .text("min face (px)")
@@ -256,9 +303,11 @@ impl App {
         ui.add(egui::Slider::new(&mut self.params.min_neighbors, 1..=8).text("min neighbors"));
         ui.add(egui::Slider::new(&mut self.params.scale_factor, 1.05..=1.5).text("scale step"));
         ui.add(egui::Slider::new(&mut self.params.step, 1..=4).text("window step"));
-        ui.checkbox(&mut self.tracking, "track between frames (Kalman)");
+        ui.checkbox(&mut self.steps.tracking, "track between frames (Kalman)");
+        ui.checkbox(&mut self.steps.eye_check, "weigh confidence by eyes");
+        ui.add(egui::Slider::new(&mut self.min_shown, 0.0..=0.99).text("min shown confidence"));
 
-        if self.still && before != self.params {
+        if self.still && before != (self.params, self.steps) {
             self.detect_still();
         }
 
@@ -306,6 +355,15 @@ impl App {
             }
         });
         ui.checkbox(&mut self.mirror, "mirror preview");
+        ui.horizontal(|ui| {
+            ui.label("working width");
+
+            for width in [640, 960, 1280, 1920] {
+                ui.selectable_value(&mut self.max_width, width, width.to_string());
+            }
+
+            ui.selectable_value(&mut self.max_width, usize::MAX, "full");
+        });
     }
 
     /// The identifier to open: the selection, or the first listed camera where one is needed.
@@ -339,7 +397,7 @@ impl App {
             });
             ui.end_row();
             ui.label("faces");
-            ui.label(self.faces.len().to_string());
+            ui.label(self.shown().count().to_string());
             ui.end_row();
             ui.label("model");
             ui.label(format!("{} features", self.detector.model().weak_count()));
@@ -360,9 +418,17 @@ impl App {
 
         painter.image(texture.id(), viewport.rect, uv, Color32::WHITE);
 
-        for face in &self.faces {
-            draw_face(&painter, &viewport, face);
+        for (face, eyes) in self.shown() {
+            draw_face(&painter, &viewport, face, eyes.roll_deg());
+            draw_eyes(&painter, &viewport, eyes);
         }
+    }
+
+    /// The faces confident enough to be drawn.
+    fn shown(&self) -> impl Iterator<Item = &(TrackedFace, Eyes)> {
+        self.faces
+            .iter()
+            .filter(|(face, _)| face.confidence >= self.min_shown)
     }
 }
 

@@ -127,7 +127,7 @@ fn harvest(args: &Args, labels: &Labels, index: usize) -> Option<Dataset> {
             .push(face_scene(mips.base(), face, [marks[0], marks[1]], reach));
     }
 
-    if index % args.background_every == 0 {
+    if index.is_multiple_of(args.background_every) {
         data.scenes.push(shrink_scene(mips.base(), labels, 512));
     }
 
