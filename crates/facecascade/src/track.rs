@@ -69,6 +69,12 @@ const ROLL_PULL: f32 = 0.7;
 /// Difference in face sizes beyond which the alignment has lost the face.
 const MAX_DRIFT: f32 = 0.2;
 
+/// Share of a box that must lie within a larger one to count as a part of that face.
+const NESTED_SHARE: f32 = 0.6;
+
+/// Largest size of such a part relative to the face.
+const NESTED_SIZE: f32 = 0.75;
+
 /// How much slower a face's size changes than its position, for the process noise.
 const SIZE_CALM: f32 = 0.3;
 
@@ -510,10 +516,15 @@ impl Tracker {
     }
 
     /// Starts tracks for detections that overlap no existing track.
+    ///
+    /// A track on a mere part of the detected face, such as a beard, does not count.
     fn adopt_new_faces(&mut self, detections: &[Detection]) {
         for detection in detections {
             let square = (detection.x, detection.y, detection.size);
-            let known = self.tracks.iter().any(|t| iou(t.square(), square) > 0.2);
+            let known = self
+                .tracks
+                .iter()
+                .any(|t| iou(t.square(), square) > 0.2 && !is_part(t.square(), square));
 
             if !known {
                 self.tracks.push(Track::new(self.next_id, detection));
@@ -522,7 +533,8 @@ impl Tracker {
         }
     }
 
-    /// Drops tracks that were missed too often, left the image or duplicate a stronger track.
+    /// Drops tracks that were missed too often, left the image, duplicate an older track or
+    /// follow a part of a confirmed face.
     fn retire_lost(&mut self, image: &GrayImage) {
         let (width, height) = (image.width() as f32, image.height() as f32);
         let max_misses = self.config.max_misses;
@@ -541,8 +553,13 @@ impl Tracker {
             let shadowed = self.tracks[..index]
                 .iter()
                 .any(|older| iou(older.square(), square) > 0.5);
+            let part = self.tracks.iter().any(|face| {
+                face.misses == 0
+                    && face.hits >= self.config.min_hits
+                    && is_part(square, face.square())
+            });
 
-            if shadowed {
+            if shadowed || part {
                 self.tracks.remove(index);
             } else {
                 index += 1;
@@ -562,6 +579,18 @@ impl Tracker {
 
         faces
     }
+}
+
+/// Whether the square `inner` covers only a part of the face in the square `outer`.
+///
+/// The detector takes beards for faces now and then. Of two such boxes on held-out photos,
+/// the larger one was always the face.
+fn is_part(inner: (f32, f32, f32), outer: (f32, f32, f32)) -> bool {
+    let across = (inner.0 + inner.2).min(outer.0 + outer.2) - inner.0.max(outer.0);
+    let down = (inner.1 + inner.2).min(outer.1 + outer.2) - inner.1.max(outer.1);
+    let shared = across.max(0.0) * down.max(0.0);
+
+    inner.2 < NESTED_SIZE * outer.2 && shared > NESTED_SHARE * inner.2 * inner.2
 }
 
 /// Largest difference in position or size between an aligned and an estimated box, in face sizes.
@@ -684,6 +713,28 @@ mod tests {
 
         assert!((track.report().roll_deg - 20.0).abs() < 1e-3);
         assert!((track.search_roll() - 20.0).abs() < 1e-3);
+    }
+
+    /// A face replaces the track on its beard, and the beard is not picked up again.
+    #[test]
+    fn face_replaces_its_beard() {
+        let image = GrayImage::new(400, 400, vec![0; 160_000]).unwrap();
+        let (face, beard) = (
+            detection(100.0, 100.0, 100.0),
+            detection(120.0, 145.0, 60.0),
+        );
+        let mut tracker = Tracker::default();
+
+        tracker.adopt_new_faces(&[beard]);
+        tracker.adopt_new_faces(&[face]);
+        tracker.tracks[1].count_hit(&face, &Config::default());
+        tracker.retire_lost(&image);
+        tracker.adopt_new_faces(&[beard]);
+        tracker.retire_lost(&image);
+
+        let sizes: Vec<f32> = tracker.tracks.iter().map(|t| t.state().2).collect();
+        assert_eq!(sizes.len(), 1);
+        assert!((sizes[0] - 100.0).abs() < 1.0);
     }
 
     /// A track fed with a steadily moving face learns its velocity and predicts ahead.
