@@ -46,7 +46,10 @@ const STATES: usize = 6;
 const OBSERVATIONS: usize = 3;
 
 /// Rolls in degrees that consecutive full scans go through.
-const SCAN_ROLLS: [f32; 5] = [0.0, 30.0, -30.0, 60.0, -60.0];
+///
+/// Every other scan is upright: most heads are, and faces the detector finds only now and
+/// then, such as profiles in dim light, need many tries.
+const SCAN_ROLLS: [f32; 8] = [0.0, 30.0, 0.0, -30.0, 0.0, 60.0, 0.0, -60.0];
 
 /// Roll offsets in degrees tried around a track's roll, indexed by its consecutive misses.
 const RETRY_ROLLS: [f32; 3] = [0.0, 20.0, -20.0];

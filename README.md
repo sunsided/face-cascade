@@ -42,7 +42,8 @@ images, rectangle features, a boosted rejection cascade), with these changes:
   per face ([`minikalman`](https://crates.io/crates/minikalman)) and searches only
   around the predictions. A full-frame scan runs every few frames to pick up new faces.
 - **Tilted heads.** The cascades only know upright faces, so the tracker turns each search
-  region upright by the head's roll. Full scans take turns through 0, ±30 and ±60 degrees.
+  region upright by the head's roll. Every other full scan is upright, the rest take turns
+  through ±30 and ±60 degrees.
 - **Head pose.** A small fully connected network (`facecascade::pose`, evaluated with a few
   lines of plain Rust) reads angles, landmarks and the exact box off the 24x24 patch. On
   larger faces the pupils are then located in the full image and set the roll. Angles are
