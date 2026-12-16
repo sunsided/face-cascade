@@ -26,7 +26,10 @@ const REACH: f32 = 0.34;
 const EXPECTED_ERROR: f32 = 0.16;
 
 /// Radius around a candidate within which gradients count, in region sides.
-const IRIS_REACH: f32 = 0.3;
+///
+/// About one and a half times the radius of an iris. With a wider reach, a shadow in the
+/// corner of the eye wins over the pupil when light comes from the side.
+const IRIS_REACH: f32 = 0.2;
 
 /// Faces below this size in pixels have too small an iris to find.
 const MIN_FACE: f32 = 80.0;
@@ -214,13 +217,13 @@ fn peak_offset(before: f32, peak: f32, after: f32) -> f32 {
 mod tests {
     use super::*;
 
-    /// A dark disk on a bright ground is found more closely than where the search started.
+    /// A dark disk as large as an iris is found more closely than where the search started.
     #[test]
     fn finds_dark_disk() {
         let (cx, cy) = (104.0f32, 97.0f32);
         let data = (0..200 * 200).map(|i| {
             let distance = ((i % 200) as f32 - cx).hypot((i / 200) as f32 - cy);
-            (60.0 + 140.0 * ((distance - 7.0) / 3.0).clamp(0.0, 1.0)) as u8
+            (60.0 + 140.0 * ((distance - 4.0) / 2.0).clamp(0.0, 1.0)) as u8
         });
         let image = GrayImage::new(200, 200, data.collect()).unwrap();
         let (x, y) = find(&image, (102.5, 99.0), 200.0, 25.0).unwrap();

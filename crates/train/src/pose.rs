@@ -11,7 +11,7 @@ use facecascade::GrayImage;
 use facecascade::pose::{LANDMARKS, OUTPUTS, features};
 use rayon::prelude::*;
 
-use crate::degrade::{between, degrade};
+use crate::degrade::{between, degrade, relight};
 use crate::patch::{Cut, Mips, WINDOW};
 use crate::pose::network::{Example, Trainer};
 use crate::prepare::{clear, load_gray};
@@ -34,6 +34,11 @@ const NOD_COPIES: usize = 10;
 
 /// Share of the copies that go through the camera simulation.
 const DEGRADED_SHARE: f32 = 0.4;
+
+/// Share of the copies that are lit from one side.
+///
+/// Shading looks much like a turned head, so the network has to see plenty of it.
+const RELIT_SHARE: f32 = 0.5;
 
 /// Arguments of the `train-pose` subcommand.
 #[derive(Debug, clap::Args)]
@@ -164,11 +169,15 @@ fn face_examples(
                 angle: (roll - residual).to_radians(),
                 mirror: copy % 2 == 1,
             };
-            let pixels = if !held_out && rng.f32() < DEGRADED_SHARE {
-                degrade(&cut_patch(mips, &cut), rng)
-            } else {
-                cut_patch(mips, &cut)
-            };
+            let mut pixels = cut_patch(mips, &cut);
+
+            if !held_out && rng.f32() < RELIT_SHARE {
+                pixels = relight(&pixels, rng);
+            }
+
+            if !held_out && rng.f32() < DEGRADED_SHARE {
+                pixels = degrade(&pixels, rng);
+            }
 
             Example {
                 input: features(&pixels),

@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::gray::GrayImage;
-use crate::integral::{CHANNELS, GRAY, Integral};
+use crate::integral::{CHANNELS, Integral};
 use crate::model::ModelError;
 use crate::pupils;
 
@@ -30,6 +30,12 @@ const CELL: usize = 2;
 
 /// Cells along each side of the patch.
 const CELLS: usize = PATCH / CELL;
+
+/// Cells in each direction that count as the surroundings of a cell.
+const AROUND: usize = 2;
+
+/// Mean gradient in gray levels that counts as noise and is not amplified.
+const NOISE_FLOOR: f32 = 2.0;
 
 /// Number of values [`features`] returns.
 pub const FEATURES: usize = CHANNELS * CELLS * CELLS;
@@ -297,7 +303,12 @@ fn upright_patch(image: &GrayImage, center: (f32, f32), size: f32, roll_deg: f32
         .shrunk(PATCH, PATCH)
 }
 
-/// Contrast-normalized channel means of a [`PATCH`]-sized image over a grid of cells.
+/// Channel means of a [`PATCH`]-sized image over a grid of cells, with local contrast
+/// normalized.
+///
+/// A shadow across the face changes brightness and contrast slowly from cell to cell.
+/// Each gray value is therefore taken relative to its surroundings, and each gradient
+/// relative to the gradients around it, which leaves hardly a trace of the shadow.
 ///
 /// # Panics
 ///
@@ -306,31 +317,63 @@ fn upright_patch(image: &GrayImage, center: (f32, f32), size: f32, roll_deg: f32
 pub fn features(patch: &GrayImage) -> Vec<f32> {
     assert_eq!((patch.width(), patch.height()), (PATCH, PATCH));
 
+    let cells = cell_means(patch);
+    let (gray, gradients) = cells.split_at(CELLS * CELLS);
+    let energy = surroundings(&gradients[..CELLS * CELLS]);
+    let level = surroundings(gray);
+    let mut values = Vec::with_capacity(FEATURES);
+
+    values.extend(
+        gray.iter()
+            .zip(&level)
+            .zip(&energy)
+            .map(|((value, around), scale)| (value - around) / (scale + NOISE_FLOOR)),
+    );
+
+    for channel in gradients.as_chunks::<{ CELLS * CELLS }>().0 {
+        let scaled = channel.iter().zip(&energy);
+        values.extend(scaled.map(|(value, scale)| value / (scale + NOISE_FLOOR)));
+    }
+
+    values
+}
+
+/// Mean of every channel over every cell, channel by channel in gray levels.
+fn cell_means(patch: &GrayImage) -> Vec<f32> {
     let integral = Integral::new(patch);
     let layout = integral.layout();
     let sums = integral.sums();
-    let scale = integral.inv_sigma(0, PATCH) / (CELL * CELL) as f32;
-    let mean = sums[PATCH * layout.stride + PATCH] as f32 / (CELLS * CELLS) as f32;
-    let mut values = Vec::with_capacity(FEATURES);
+    let mut means = Vec::with_capacity(FEATURES);
 
     for channel in 0..CHANNELS {
-        let offset = if channel == usize::from(GRAY) {
-            mean
-        } else {
-            0.0
-        };
-
         for row in 0..CELLS {
             for column in 0..CELLS {
                 let top = channel * layout.plane + row * CELL * layout.stride + column * CELL;
                 let bottom = top + CELL * layout.stride;
                 let sum = sums[bottom + CELL] + sums[top] - sums[bottom] - sums[top + CELL];
-                values.push((sum as f32 - offset) * scale);
+                means.push(sum as f32 / (CELL * CELL) as f32);
             }
         }
     }
 
-    values
+    means
+}
+
+/// Mean of each cell and the cells up to [`AROUND`] away from it.
+fn surroundings(cells: &[f32]) -> Vec<f32> {
+    let near = |at: usize| at.saturating_sub(AROUND)..(at + AROUND + 1).min(CELLS);
+
+    (0..CELLS * CELLS)
+        .map(|index| {
+            let (rows, columns) = (near(index / CELLS), near(index % CELLS));
+            let count = rows.len() * columns.len();
+            let sum: f32 = rows
+                .flat_map(|row| &cells[row * CELLS + columns.start..row * CELLS + columns.end])
+                .sum();
+
+            sum / count as f32
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -51,6 +51,17 @@ pub fn degrade(image: &GrayImage, rng: &mut fastrand::Rng) -> GrayImage {
     }
 }
 
+/// Returns a copy of `image` that is lit from a random side.
+#[must_use]
+pub fn relight(image: &GrayImage, rng: &mut fastrand::Rng) -> GrayImage {
+    let (width, height) = (image.width(), image.height());
+    let mut pixels: Vec<f32> = image.data().iter().map(|&p| f32::from(p)).collect();
+    light_from_side(&mut pixels, width, height, rng);
+    let data = pixels.iter().map(|p| p.round() as u8).collect();
+
+    GrayImage::new(width, height, data).expect("one output per input pixel")
+}
+
 /// Darkens one side of the image along a soft edge of random direction, place and width.
 fn light_from_side(pixels: &mut [f32], width: usize, height: usize, rng: &mut fastrand::Rng) {
     let (sin, cos) = between(rng, 0.0, core::f32::consts::TAU).sin_cos();
