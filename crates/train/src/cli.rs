@@ -6,7 +6,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use facecascade::{Detector, GrayImage, Model, Params};
 
-use crate::{eval, eyes, pose, prepare, train};
+use crate::{compare, eval, eyes, pose, prepare, train};
 
 /// Train, evaluate and try out `facecascade` models.
 #[derive(Debug, Parser)]
@@ -30,6 +30,8 @@ enum Command {
     TrainPose(pose::Args),
     /// Measure recall and false positives on held-out images.
     Eval(eval::Args),
+    /// Check the integer scan path against the float reference, window by window.
+    Compare(compare::Args),
     /// Run a model on one image and write a copy with the detections drawn in.
     Detect(DetectArgs),
 }
@@ -66,6 +68,7 @@ impl Cli {
             Command::Train(args) => train::run(&args),
             Command::TrainPose(args) => pose::run(&args),
             Command::Eval(args) => eval::run(&args),
+            Command::Compare(args) => compare::run(&args),
             Command::Detect(args) => detect(&args),
         }
     }

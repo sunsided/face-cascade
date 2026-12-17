@@ -3,9 +3,10 @@
 //! Every candidate feature is binned once per stage for every sample. A boosting
 //! round then only accumulates weights per bin, which is a tight loop over bytes.
 
-use facecascade::{BINS, CompiledFeature, Feature, Weak};
+use facecascade::{BINS, CompiledFeature, Feature, FixedCascade, FixedWeak, Weak, on_score_grid};
 use rayon::prelude::*;
 
+use crate::patch::WINDOW;
 use crate::samples::{LAYOUT, Samples, TABLE_LEN};
 
 /// Weight mass added to every bin so that empty bins get a finite vote.
@@ -15,12 +16,13 @@ const SMOOTHING: f64 = 1e-3;
 const RANGE_SAMPLES: usize = 1500;
 
 /// A candidate weak learner: a feature and the binning of its value range.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Candidate {
     /// The feature.
     pub feature: Feature,
-    /// The feature compiled for sample tables.
-    compiled: CompiledFeature,
+    /// The candidate as a one-learner integer cascade for sample tables, which bins
+    /// samples exactly as the detector will.
+    fixed: FixedCascade,
     /// Feature value at the lower edge of bin zero.
     lo: f32,
     /// Bins per unit of feature value.
@@ -30,13 +32,12 @@ pub struct Candidate {
 impl Candidate {
     /// Bin of this candidate's feature value on sample `index`.
     fn bin(&self, samples: &Samples, index: usize) -> u8 {
-        let value = self.compiled.value(
-            samples.tables(),
-            index * TABLE_LEN,
-            samples.inv_sigma(index),
-        );
+        let bin = self
+            .fixed
+            .bin(0, samples.tables(), index * TABLE_LEN, samples.norm(index));
 
-        (((value - self.lo) * self.inv_step) as i32).clamp(0, BINS as i32 - 1) as u8
+        // Bins are below BINS, so they fit a byte.
+        bin as u8
     }
 
     /// Turns the candidate into a weak learner with the given vote table.
@@ -76,11 +77,20 @@ pub fn candidates(features: &[Feature], sets: [&Samples; 2]) -> Vec<Candidate> {
             let lo = values[values.len() / 50];
             let hi = values[values.len() - 1 - values.len() / 50];
 
+            let inv_step = BINS as f32 / (hi - lo).max(1e-3);
+            let weak = Weak {
+                feature: *feature,
+                lo,
+                inv_step,
+                lut: [0.0; BINS],
+                reject: f32::NEG_INFINITY,
+            };
+
             Candidate {
                 feature: *feature,
-                compiled,
+                fixed: FixedCascade::new(&[FixedWeak::new(&weak)], LAYOUT, WINDOW as u8, false),
                 lo,
-                inv_step: BINS as f32 / (hi - lo).max(1e-3),
+                inv_step,
             }
         })
         .collect()
@@ -193,7 +203,8 @@ pub fn round(candidates: &[Candidate], positives: &mut Side, negatives: &mut Sid
         let face = faces[chosen * BINS + b] + SMOOTHING;
         let other = others[chosen * BINS + b] + SMOOTHING;
 
-        (0.5 * (face / other).ln()) as f32
+        // On the detector's score grid, so that training sums what the detector sums.
+        on_score_grid((0.5 * (face / other).ln()) as f32)
     });
 
     positives.apply(count, chosen, &lut);

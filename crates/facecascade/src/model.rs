@@ -5,6 +5,7 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::feature::Feature;
+use crate::fixed::MAX_WINDOW;
 
 /// Number of bins in the look-up table of a weak learner.
 pub const BINS: usize = 16;
@@ -123,7 +124,7 @@ impl fmt::Display for ModelError {
         match self {
             Self::BadMagic => write!(f, "not a face cascade model (bad magic)"),
             Self::Decode(error) => write!(f, "corrupt face cascade model: {error}"),
-            Self::Shape => write!(f, "layer sizes of the pose model do not fit together"),
+            Self::Shape => write!(f, "the model's layers or features do not fit together"),
         }
     }
 }
@@ -136,11 +137,35 @@ impl Model {
     /// # Errors
     ///
     /// Returns [`ModelError::BadMagic`] if the data is not a model file and
-    /// [`ModelError::Decode`] if it is truncated or corrupt.
+    /// [`ModelError::Decode`] if it is truncated or corrupt. Returns
+    /// [`ModelError::Shape`] if the window is larger than
+    /// [`MAX_WINDOW`], a rectangle leaves the window, or a
+    /// feature's weights have no integer form (see [`Feature::integer_weights`]).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ModelError> {
         let payload = bytes.strip_prefix(MAGIC).ok_or(ModelError::BadMagic)?;
+        let model: Self = postcard::from_bytes(payload).map_err(ModelError::Decode)?;
 
-        postcard::from_bytes(payload).map_err(ModelError::Decode)
+        if model.fits_integer_path() {
+            Ok(model)
+        } else {
+            Err(ModelError::Shape)
+        }
+    }
+
+    /// Whether the integer-only detector can evaluate every weak learner of the model.
+    fn fits_integer_path(&self) -> bool {
+        let cascades = core::iter::once(&self.root).chain(self.branches.iter().map(|b| &b.cascade));
+        let inside = |weak: &Weak| {
+            weak.feature.rects.iter().all(|r| {
+                u16::from(r.x) + u16::from(r.w) <= u16::from(self.window)
+                    && u16::from(r.y) + u16::from(r.h) <= u16::from(self.window)
+            })
+        };
+
+        self.window <= MAX_WINDOW
+            && cascades
+                .flat_map(|cascade| &cascade.weaks)
+                .all(|weak| inside(weak) && weak.feature.integer_weights().is_some())
     }
 
     /// Encodes the model in its compact binary format.

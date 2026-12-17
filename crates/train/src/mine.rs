@@ -1,6 +1,6 @@
 //! Hard-negative mining: collecting non-face windows the cascade still accepts.
 
-use facecascade::{Cascade, CompiledCascade, GrayImage, Integral};
+use facecascade::{Cascade, FixedCascade, GrayImage, Integral};
 use rayon::prelude::*;
 
 use crate::dataset::Scene;
@@ -221,24 +221,22 @@ fn scan_level(
     rng: &mut fastrand::Rng,
 ) {
     let integral = Integral::new(level);
-    let compiled: Vec<CompiledCascade> = cascades
+    let compiled: Vec<FixedCascade> = cascades
         .iter()
-        .map(|cascade| CompiledCascade::new(cascade, integral.layout(), WINDOW as u8, false))
+        .map(|cascade| FixedCascade::from_cascade(cascade, integral.layout(), WINDOW as u8, false))
         .collect();
     let sums = integral.sums();
 
     for y in 0..=level.height() - WINDOW {
         for x in 0..=level.width() - WINDOW {
             let origin = integral.origin(x, y);
-            let inv_sigma = integral.inv_sigma(origin, WINDOW);
+            let norm = integral.norm(origin, WINDOW);
             mined.scanned += 1;
 
             // Each cascade starts from the score of the one before it, as in the detector.
             let passes = compiled
                 .iter()
-                .try_fold(0.0, |score, cascade| {
-                    cascade.score(sums, origin, inv_sigma, score)
-                })
+                .try_fold(0, |score, cascade| cascade.score(sums, origin, norm, score))
                 .is_some();
 
             if !passes || view.overlaps_face(x, y) {

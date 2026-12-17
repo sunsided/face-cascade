@@ -116,6 +116,41 @@ impl Feature {
         Self { channel, rects }
     }
 
+    /// The weights as integer numerators over a common positive denominator.
+    ///
+    /// Returns `(n, d)` with `weight_i = n_i / d`, so that the integer-only path
+    /// computes the feature from exact integer sums (see [`crate::FixedWeak`]).
+    /// A [`Feature::mean`] gives `([1, 0, 0], A)`; a [`Feature::contrast`] with
+    /// outer area `A_o`, bright area `A_b` and dark area `A_d = A_o - A_b` gives
+    /// `([-A_b, A_o, A_o], A_b * A_d)`. Returns `None` for weights of any other form.
+    #[must_use]
+    pub fn integer_weights(&self) -> Option<([i32; 3], u32)> {
+        let areas = self.rects.map(|r| r.area() as i32);
+        let (numerators, denominator) = match self.len() {
+            1 => ([1, 0, 0], areas[0]),
+            2 | 3 => {
+                let bright: i32 = areas[1..].iter().sum();
+                let dark = areas[0] - bright;
+                let numerators = [
+                    -bright,
+                    areas[0],
+                    if self.len() == 3 { areas[0] } else { 0 },
+                ];
+
+                (numerators, bright * dark)
+            }
+            _ => return None,
+        };
+
+        let matches = self.rects.iter().zip(numerators).all(|(r, n)| {
+            let exact = f64::from(n) / f64::from(denominator);
+
+            (f64::from(r.weight) - exact).abs() <= 1e-5 * exact.abs()
+        });
+
+        (denominator > 0 && matches).then(|| (numerators, denominator.unsigned_abs()))
+    }
+
     /// Number of rectangles in use.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -186,5 +221,25 @@ mod tests {
 
         assert!(total.abs() < 1e-5);
         assert_eq!(feature.len(), 2);
+    }
+
+    /// Built features have integer weights; mirroring keeps them; arbitrary weights have none.
+    #[test]
+    fn integer_weights() {
+        let contrast = Feature::contrast((0, 0, 9, 9), &[(0, 0, 3, 9), (6, 0, 3, 9)]);
+
+        assert_eq!(contrast.integer_weights(), Some(([-54, 81, 81], 54 * 27)));
+        assert_eq!(
+            contrast.mirrored(24).integer_weights(),
+            contrast.integer_weights()
+        );
+        assert_eq!(
+            Feature::mean(3, (1, 1, 4, 5)).integer_weights(),
+            Some(([1, 0, 0], 20))
+        );
+
+        let mut odd = Feature::mean(0, (0, 0, 4, 4));
+        odd.rects[0].weight = 0.3;
+        assert_eq!(odd.integer_weights(), None);
     }
 }

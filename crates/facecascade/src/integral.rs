@@ -6,7 +6,7 @@ use crate::gray::GrayImage;
 ///
 /// Flat windows (walls, blown-out highlights) would otherwise turn sensor noise
 /// into full-strength features after contrast normalization.
-const MIN_SIGMA: f32 = 2.0;
+const MIN_SIGMA: u16 = 2;
 
 /// Number of orientation bins the gradient is split into.
 pub const ORIENTATIONS: usize = 6;
@@ -205,7 +205,33 @@ impl Integral {
         let mean_sq = corner_sum(&self.sq, origin, down, window) as f32 / area;
         let variance = mean_sq - mean * mean;
 
-        1.0 / variance.max(MIN_SIGMA * MIN_SIGMA).sqrt()
+        1.0 / variance.max(f32::from(MIN_SIGMA * MIN_SIGMA)).sqrt()
+    }
+
+    /// Integer counterpart of [`Integral::inv_sigma`]: `2^31 / σ`, rounded down.
+    ///
+    /// The variance is computed exactly as `n·Σx² − (Σx)²` over the `n` pixels of
+    /// the window, and the deviation is clamped at `MIN_SIGMA` as in the float
+    /// path. The result lies in `2^31 / 127.5 ..= 2^30`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the window reaches outside the image or is larger than
+    /// [`MAX_WINDOW`](crate::MAX_WINDOW).
+    #[must_use]
+    pub fn norm(&self, origin: usize, window: usize) -> i32 {
+        let down = origin + window * self.stride();
+        let n = (window * window) as u64;
+        let sum = u64::from(corner_sum(&self.sum, origin, down, window));
+        let square = u64::from(corner_sum(&self.sq, origin, down, window));
+        let variance = n * square - sum * sum;
+        // floor(2^11 n σ), at least 2^11 n MIN_SIGMA; the shifts fit u64 up to MAX_WINDOW.
+        let scaled = (variance << 22)
+            .isqrt()
+            .max((u64::from(MIN_SIGMA) * n) << 11);
+
+        i32::try_from((n << 42) / scaled)
+            .expect("σ is at least MIN_SIGMA, so the norm is at most 2^30")
     }
 }
 
@@ -249,6 +275,17 @@ mod tests {
     fn flat_window_is_clamped() {
         let integral = Integral::new(&GrayImage::new(8, 8, vec![200; 64]).unwrap());
 
-        assert!((integral.inv_sigma(0, 8) - 1.0 / MIN_SIGMA).abs() < 1e-6);
+        assert!((integral.inv_sigma(0, 8) - 1.0 / f32::from(MIN_SIGMA)).abs() < 1e-6);
+        assert_eq!(integral.norm(0, 8), 1 << 30);
+    }
+
+    /// The integer norm matches `2^31 / σ` of a textured window.
+    #[test]
+    fn norm_matches_float() {
+        let data: Vec<u8> = (0..64).map(|i| (i * 37 % 251) as u8).collect();
+        let integral = Integral::new(&GrayImage::new(8, 8, data).unwrap());
+        let expected = 2f32.powi(31) * integral.inv_sigma(0, 8);
+
+        assert!((integral.norm(0, 8) as f32 / expected - 1.0).abs() < 1e-5);
     }
 }

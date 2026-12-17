@@ -45,11 +45,11 @@ impl CompiledFeature {
     #[inline]
     #[must_use]
     pub fn value(&self, sums: &[u32], origin: usize, inv_sigma: f32) -> f32 {
-        let mut value = self.weights[0] * rect_sum(sums, origin, &self.corners[0])
-            + self.weights[1] * rect_sum(sums, origin, &self.corners[1]);
+        let term = |i: usize| self.weights[i] * rect_sum(sums, origin, &self.corners[i]) as f32;
+        let mut value = term(0) + term(1);
 
         if self.three {
-            value += self.weights[2] * rect_sum(sums, origin, &self.corners[2]);
+            value += term(2);
         }
 
         value * inv_sigma
@@ -82,7 +82,7 @@ impl CompiledWeak {
 }
 
 /// Table offsets of the four corners of `rect` for the given row stride and channel offset.
-fn corner_offsets(rect: Rect, stride: usize, channel: usize) -> [u32; 4] {
+pub(crate) fn corner_offsets(rect: Rect, stride: usize, channel: usize) -> [u32; 4] {
     let (x, y) = (usize::from(rect.x), usize::from(rect.y));
     let (w, h) = (usize::from(rect.w), usize::from(rect.h));
     let top = channel + y * stride + x;
@@ -93,13 +93,13 @@ fn corner_offsets(rect: Rect, stride: usize, channel: usize) -> [u32; 4] {
 
 /// Pixel sum of one rectangle of the window at table index `origin`.
 #[inline]
-fn rect_sum(sums: &[u32], origin: usize, corners: &[u32; 4]) -> f32 {
+pub(crate) fn rect_sum(sums: &[u32], origin: usize, corners: &[u32; 4]) -> u32 {
     let at = |i: usize| sums[origin + corners[i] as usize];
 
     at(0)
         .wrapping_sub(at(1))
         .wrapping_sub(at(2))
-        .wrapping_add(at(3)) as f32
+        .wrapping_add(at(3))
 }
 
 /// A [`Cascade`] prepared for fast evaluation on integral images of one layout.

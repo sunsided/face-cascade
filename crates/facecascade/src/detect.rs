@@ -1,6 +1,6 @@
 //! The sliding-window detector: pyramid, scan, pose branches and merging.
 
-use crate::compiled::CompiledCascade;
+use crate::fixed::{FixedCascade, FixedWeak, quantize, score_to_f32};
 use crate::gray::GrayImage;
 use crate::integral::Integral;
 use crate::model::Model;
@@ -120,8 +120,8 @@ impl Default for Params {
 /// A pose branch compiled for one pyramid level.
 #[derive(Debug, Default)]
 struct LevelBranch {
-    /// The compiled cascade, possibly mirrored.
-    cascade: CompiledCascade,
+    /// The quantized cascade resolved for the level, possibly mirrored.
+    cascade: FixedCascade,
     /// Index of the model branch it came from.
     branch: usize,
     /// Yaw in degrees reported for hits of this cascade.
@@ -136,6 +136,10 @@ struct LevelBranch {
 pub struct Detector {
     /// The model being evaluated.
     model: Model,
+    /// The root cascade quantized for integer evaluation.
+    root: Vec<FixedWeak>,
+    /// Each branch's cascade quantized for integer evaluation, in model order.
+    branches: Vec<Vec<FixedWeak>>,
     /// The source image shrunk by powers of two; index `i` is `1 / 2^i` scale.
     mips: Vec<GrayImage>,
     /// Scratch image for the current pyramid level.
@@ -146,9 +150,20 @@ pub struct Detector {
 
 impl Detector {
     /// Creates a detector for `model`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a feature's weights have no integer form, which
+    /// [`Model::from_bytes`] rules out for loaded models.
     #[must_use]
     pub fn new(model: Model) -> Self {
         Self {
+            root: quantize(&model.root),
+            branches: model
+                .branches
+                .iter()
+                .map(|b| quantize(&b.cascade))
+                .collect(),
             model,
             mips: Vec::new(),
             level: GrayImage::default(),
@@ -306,22 +321,22 @@ impl Detector {
     }
 
     /// Compiles the root and all branches (and their mirrors) for the current level.
-    fn compile_level(&self) -> (CompiledCascade, Vec<LevelBranch>) {
+    fn compile_level(&self) -> (FixedCascade, Vec<LevelBranch>) {
         let layout = self.integral.layout();
         let window = self.model.window;
-        let root = CompiledCascade::new(&self.model.root, layout, window, false);
+        let root = FixedCascade::new(&self.root, layout, window, false);
         let mut branches = Vec::new();
 
-        for (index, branch) in self.model.branches.iter().enumerate() {
+        for (index, (branch, weaks)) in self.model.branches.iter().zip(&self.branches).enumerate() {
             branches.push(LevelBranch {
-                cascade: CompiledCascade::new(&branch.cascade, layout, window, false),
+                cascade: FixedCascade::new(weaks, layout, window, false),
                 branch: index,
                 yaw_deg: branch.yaw_deg,
             });
 
             if branch.mirror {
                 branches.push(LevelBranch {
-                    cascade: CompiledCascade::new(&branch.cascade, layout, window, true),
+                    cascade: FixedCascade::new(weaks, layout, window, true),
                     branch: index,
                     yaw_deg: -branch.yaw_deg,
                 });
@@ -341,19 +356,18 @@ impl Detector {
         for y in (0..=self.integral.height() - window).step_by(step) {
             for x in (0..=self.integral.width() - window).step_by(step) {
                 let origin = self.integral.origin(x, y);
-                let inv_sigma = self.integral.inv_sigma(origin, window);
+                let norm = self.integral.norm(origin, window);
 
-                let Some(root_score) = root.score(sums, origin, inv_sigma, 0.0) else {
+                let Some(root_score) = root.score(sums, origin, norm, 0) else {
                     continue;
                 };
 
                 for level_branch in &branches {
-                    let Some(score) = level_branch
-                        .cascade
-                        .score(sums, origin, inv_sigma, root_score)
+                    let Some(score) = level_branch.cascade.score(sums, origin, norm, root_score)
                     else {
                         continue;
                     };
+                    let score = score_to_f32(score);
                     let calibration = self.model.branches[level_branch.branch].cascade.calibration;
                     let confidence = calibration.confidence(score);
 

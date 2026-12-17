@@ -1,9 +1,10 @@
 //! Training of a single cascade stage.
 
-use facecascade::{Cascade, CompiledFeature, Feature, Weak};
+use facecascade::{Cascade, Feature, FixedCascade, FixedWeak, Weak};
 
 use super::{Args, Faces, Negatives};
 use crate::boost::{self, Side};
+use crate::patch::WINDOW;
 use crate::samples::{LAYOUT, Samples, TABLE_LEN};
 
 /// Fewest weak learners a stage adds before it may stop.
@@ -105,17 +106,13 @@ fn print_progress(added: usize, face_scores: &[&[f32]], negative_scores: &[f32])
     );
 }
 
-/// Adds the vote of `weak` to the running score of every sample.
+/// Adds the vote of `weak` to the running score of every sample, binned as the detector bins.
 fn vote(weak: &Weak, samples: &Samples, scores: &mut [f32]) {
-    let compiled = CompiledFeature::new(&weak.feature, LAYOUT);
+    let fixed = FixedCascade::new(&[FixedWeak::new(weak)], LAYOUT, WINDOW as u8, false);
 
     for (index, score) in scores.iter_mut().enumerate() {
-        let value = compiled.value(
-            samples.tables(),
-            index * TABLE_LEN,
-            samples.inv_sigma(index),
-        );
-        *score += weak.lut[weak.bin(value)];
+        let bin = fixed.bin(0, samples.tables(), index * TABLE_LEN, samples.norm(index));
+        *score += weak.lut[bin];
     }
 }
 

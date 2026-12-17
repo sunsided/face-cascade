@@ -52,6 +52,7 @@ mod compiled;
 mod detect;
 pub mod eyes;
 mod feature;
+mod fixed;
 mod gray;
 mod integral;
 mod model;
@@ -64,6 +65,10 @@ pub mod track;
 pub use compiled::{CompiledCascade, CompiledFeature};
 pub use detect::{Candidate, Detection, Detector, Params, View};
 pub use feature::{Feature, Rect};
+pub use fixed::{
+    FixedCascade, FixedWeak, MAX_WINDOW, SCORE_ONE, on_score_grid, quantize, score_from_f32,
+    score_to_f32,
+};
 pub use gray::{GrayImage, ImageError};
 pub use integral::{CHANNELS, GRAY, Integral, Layout, MAGNITUDE, ORIENTATIONS};
 pub use model::{BINS, Branch, Calibration, Cascade, Model, ModelError, Pose, Weak};

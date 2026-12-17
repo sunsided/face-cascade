@@ -1,6 +1,8 @@
 //! Training samples stored as ready-to-evaluate integral tables.
 
-use facecascade::{CHANNELS, Cascade, CompiledCascade, GrayImage, Integral, Layout};
+use facecascade::{
+    CHANNELS, Cascade, FixedCascade, GrayImage, Integral, Layout, score_from_f32, score_to_f32,
+};
 
 use crate::patch::{PATCH_LEN, WINDOW};
 
@@ -27,6 +29,8 @@ pub struct Samples {
     tables: Vec<u32>,
     /// Reciprocal standard deviation of each sample.
     inv_sigma: Vec<f32>,
+    /// Integer normalization of each sample, see [`Integral::norm`].
+    norm: Vec<i32>,
 }
 
 impl Samples {
@@ -54,6 +58,7 @@ impl Samples {
 
         self.tables.extend_from_slice(integral.sums());
         self.inv_sigma.push(integral.inv_sigma(0, WINDOW));
+        self.norm.push(integral.norm(0, WINDOW));
     }
 
     /// Number of samples.
@@ -74,9 +79,16 @@ impl Samples {
         self.inv_sigma[index]
     }
 
+    /// Integer normalization of sample `index`, see [`Integral::norm`].
+    #[must_use]
+    pub fn norm(&self, index: usize) -> i32 {
+        self.norm[index]
+    }
+
     /// Scores every sample with `cascade`, starting from the sample's entry in `initial`.
     ///
-    /// `None` marks rejected samples.
+    /// `None` marks rejected samples. Scores come from the integer path the
+    /// detector runs, converted to float.
     ///
     /// # Panics
     ///
@@ -85,10 +97,10 @@ impl Samples {
     pub fn scores(&self, cascade: &Cascade, initial: &[f32]) -> Vec<Option<f32>> {
         assert_eq!(initial.len(), self.len(), "one initial score per sample");
 
-        let compiled = CompiledCascade::new(cascade, LAYOUT, WINDOW as u8, false);
+        let compiled = FixedCascade::from_cascade(cascade, LAYOUT, WINDOW as u8, false);
 
         (0..self.len())
-            .map(|i| compiled.score(&self.tables, i * TABLE_LEN, self.inv_sigma[i], initial[i]))
+            .map(|i| self.fixed_score(&compiled, i, initial[i]))
             .collect()
     }
 
@@ -101,21 +113,26 @@ impl Samples {
         let mut scores = vec![Some(0.0); self.len()];
 
         for cascade in prefix {
-            let compiled = CompiledCascade::new(cascade, LAYOUT, WINDOW as u8, false);
+            let compiled = FixedCascade::from_cascade(cascade, LAYOUT, WINDOW as u8, false);
 
             for (index, score) in scores.iter_mut().enumerate() {
-                *score = score.and_then(|initial| {
-                    compiled.score(
-                        &self.tables,
-                        index * TABLE_LEN,
-                        self.inv_sigma[index],
-                        initial,
-                    )
-                });
+                *score = score.and_then(|initial| self.fixed_score(&compiled, index, initial));
             }
         }
 
         scores
+    }
+
+    /// Integer score of sample `index` under `compiled`, starting from `initial`, as a float.
+    fn fixed_score(&self, compiled: &FixedCascade, index: usize, initial: f32) -> Option<f32> {
+        compiled
+            .score(
+                &self.tables,
+                index * TABLE_LEN,
+                self.norm[index],
+                score_from_f32(initial),
+            )
+            .map(score_to_f32)
     }
 
     /// Keeps only the samples whose flag in `keep` is set.
@@ -133,6 +150,7 @@ impl Samples {
             kept.tables
                 .extend_from_slice(&self.tables[start..start + TABLE_LEN]);
             kept.inv_sigma.push(self.inv_sigma[index]);
+            kept.norm.push(self.norm[index]);
         }
 
         *self = kept;
@@ -144,6 +162,52 @@ mod tests {
     use super::*;
     use crate::features;
     use facecascade::CompiledFeature;
+
+    /// The trainer scores a patch exactly as the detector scores the same window.
+    #[test]
+    fn scores_match_detector() {
+        use facecascade::{
+            Branch, Calibration, Detector, Model, Params, Pose, Weak, on_score_grid,
+        };
+
+        let mut rng = fastrand::Rng::with_seed(11);
+        let mut cascade = || Cascade {
+            weaks: features::sample(&features::enumerate(), 40, &mut rng.clone())
+                .into_iter()
+                .map(|feature| Weak {
+                    feature,
+                    lo: -1.0 - rng.f32(),
+                    inv_step: 1.0 + 20.0 * rng.f32(),
+                    lut: core::array::from_fn(|_| on_score_grid(rng.f32() - 0.4)),
+                    reject: f32::NEG_INFINITY,
+                })
+                .collect(),
+            calibration: Calibration::default(),
+        };
+        let model = Model {
+            window: WINDOW as u8,
+            root: cascade(),
+            branches: vec![Branch {
+                pose: Pose::Frontal,
+                yaw_deg: 0.0,
+                mirror: false,
+                cascade: cascade(),
+            }],
+        };
+        let patch: Vec<u8> = (0..PATCH_LEN).map(|_| rng.u8(..)).collect();
+        let samples = Samples::from_patches(&patch);
+        let expected = samples.prefix_scores(&[&model.root, &model.branches[0].cascade])[0];
+        let image = GrayImage::new(WINDOW, WINDOW, patch).unwrap();
+        let params = Params {
+            min_size: WINDOW as f32,
+            min_confidence: 0.0,
+            ..Params::default()
+        };
+        let found = Detector::new(model).candidates(&image, &params);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(Some(found[0].score), expected);
+    }
 
     /// Compiled feature values on sample tables match a brute-force evaluation on the pixels.
     #[test]

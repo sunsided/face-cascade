@@ -1,6 +1,6 @@
 //! Per-learner rejection thresholds for early exits (the "soft" in soft cascade).
 
-use facecascade::{Cascade, CompiledCascade};
+use facecascade::{Cascade, FixedCascade, score_from_f32, score_to_f32};
 
 use super::Faces;
 use crate::patch::WINDOW;
@@ -18,9 +18,9 @@ struct Traces {
 }
 
 impl Traces {
-    /// Evaluates `cascade` on every face of every set, ignoring rejection.
+    /// Evaluates `cascade` on every face of every set with the detector's integer path, ignoring rejection.
     fn new(cascade: &Cascade, sets: &[&mut Faces]) -> Self {
-        let compiled = CompiledCascade::new(cascade, LAYOUT, WINDOW as u8, false);
+        let compiled = FixedCascade::from_cascade(cascade, LAYOUT, WINDOW as u8, false);
         let mut scores = Vec::new();
         let mut trace = Vec::new();
 
@@ -32,11 +32,11 @@ impl Traces {
                 compiled.trace(
                     samples.tables(),
                     origin,
-                    samples.inv_sigma(index),
-                    initial,
+                    samples.norm(index),
+                    score_from_f32(initial),
                     &mut trace,
                 );
-                scores.extend_from_slice(&trace);
+                scores.extend(trace.iter().map(|&units| score_to_f32(units)));
             }
         }
 

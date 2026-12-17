@@ -12,6 +12,7 @@
 
 mod boost;
 mod cli;
+mod compare;
 mod dataset;
 mod degrade;
 mod eval;

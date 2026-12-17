@@ -44,6 +44,16 @@ images, rectangle features, a boosted rejection cascade), with these changes:
 - **Tilted heads.** The cascades only know upright faces, so the tracker turns each search
   region upright by the head's roll. Every other full scan is upright, the rest take turns
   through ±30 and ±60 degrees.
+- **Integer window scan.** Scanning the windows uses only integer arithmetic: 32-bit
+  adds, multiplies and shifts per weak learner, plus one 64-bit square root and division
+  per window. This is a first step toward microcontrollers without a floating-point unit;
+  the pyramid, the confidence calibration and the tracker still use floats. The float
+  model is quantized when it is loaded: rectangle weights become exact integer
+  fractions, each window's contrast normalization comes from its exact integer variance,
+  and scores are fixed point with 13 fraction bits. The trainer bins, votes and sets its
+  thresholds on the same integer scores, so a model behaves in the detector as it did in
+  training. On held-out WIDER FACE images it finds the same faces as the float reference
+  it replaced, give or take one face per column of the `eval` table.
 - **Head pose.** A small fully connected network (`facecascade::pose`, evaluated with a few
   lines of plain Rust) reads angles, landmarks and the exact box off the 24x24 patch. On
   larger faces the pupils are then located in the full image and set the roll. Angles are
@@ -105,6 +115,7 @@ fc-train prepare --images WIDER_train/images --labels label.txt \
 fc-train train --data data --out models/default.fcm --stage-hit 0.99 --stage-fpr 0.4 \
     --root-fpr 0.05 --root-stages 2
 fc-train eval --images WIDER_train/images
+fc-train compare --images WIDER_train/images
 fc-train detect photo.jpg --out detections.png
 ```
 
@@ -115,7 +126,8 @@ mines new false positives from the training images with the cascade so far.
 Part of the patches and scenes go through a simulation of cheap cameras in bad light (side
 light, gamma, under-exposure, noise, JPEG), faces looking up or down get extra copies, and
 tilted faces are turned upright. `eval --degrade` measures a model under the same
-conditions. The bundled `default.fcm` was still trained without all this.
+conditions. `compare` runs every window through the integer scan and the float
+reference and reports how often they disagree. The bundled `default.fcm` was still trained without all this.
 
 The head pose estimator is trained straight from the images:
 
